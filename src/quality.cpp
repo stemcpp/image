@@ -212,4 +212,408 @@ Result<f64> ssim(MatRef<f64> a, MatRef<f64> b, f64 dynamic_range, Allocator* all
     return (cnt > 0) ? (sum / as<f64>(cnt)) : 1.0;
 }
 
+f64 corr2(ArrayRef<f64> a, ArrayRef<f64> b) noexcept {
+    const usize n = a.size();
+    if (n == 0u || b.size() != n) return Limits<f64>::quiet_nan();
+    f64 sa = 0.0;
+    f64 sb = 0.0;
+    for (usize i = 0u; i < n; ++i) {
+        sa += a[i];
+        sb += b[i];
+    }
+    const f64 ma = sa / as<f64>(n);
+    const f64 mb = sb / as<f64>(n);
+    f64 cov = 0.0;
+    f64 va = 0.0;
+    f64 vb = 0.0;
+    for (usize i = 0u; i < n; ++i) {
+        const f64 da = a[i] - ma;
+        const f64 db = b[i] - mb;
+        cov += da * db;
+        va += da * da;
+        vb += db * db;
+    }
+    const f64 denom = keel::sqrt(va * vb);
+    if (!(denom > 0.0)) return Limits<f64>::quiet_nan();
+    return cov / denom;
+}
+
+namespace {
+
+Array<f64> default_msssim_weights(i32 n, Allocator* alloc) {
+    if (n < 1) n = 1;
+    Array<f64> w(as<usize>(n), 0.0, alloc);
+    if (n == 1) {
+        w[0] = 1.0;
+        return w;
+    }
+    const f64 half = as<f64>(n - 1) * 0.5;
+    f64 s = 0.0;
+    for (i32 i = 0; i < n; ++i) {
+        const f64 x = as<f64>(i) - half;
+        w[as<usize>(i)] = keel::exp(-0.5 * x * x);
+        s += w[as<usize>(i)];
+    }
+    for (usize i = 0u; i < w.size(); ++i) w[i] /= s;
+    return w;
+}
+
+inline usize clamp_idx(i64 idx, usize n) noexcept {
+    if (idx < 0) return 0u;
+    if (idx >= as<i64>(n)) return n - 1u;
+    return as<usize>(idx);
+}
+
+void compute_ssim_terms(ArrayRef<f64> mu_a, ArrayRef<f64> mu_b, ArrayRef<f64> sa2,
+                        ArrayRef<f64> sb2, ArrayRef<f64> sab, f64 c1, f64 c2,
+                        bool include_luminance, MutArrayRef<f64> out) noexcept {
+    const usize total = out.size();
+    for (usize i = 0u; i < total; ++i) {
+        const f64 mua = mu_a[i];
+        const f64 mub = mu_b[i];
+        const f64 mu_xy = mua * mub;
+        const f64 mux2 = mua * mua;
+        const f64 muy2 = mub * mub;
+        const f64 vx = keel::max(0.0, sa2[i] - mux2);
+        const f64 vy = keel::max(0.0, sb2[i] - muy2);
+        const f64 cov = sab[i] - mu_xy;
+        const f64 num2 = 2.0 * cov + c2;
+        const f64 den2 = vx + vy + c2;
+        f64 m = 1.0;
+        if (include_luminance) {
+            const f64 num1 = 2.0 * mu_xy + c1;
+            const f64 den1 = mux2 + muy2 + c1;
+            m = (den1 != 0.0 && den2 != 0.0) ? ((num1 * num2) / (den1 * den2)) : 1.0;
+        } else {
+            m = (den2 != 0.0) ? (num2 / den2) : 1.0;
+        }
+        if (m > 1.0) m = 1.0;
+        out[i] = m;
+    }
+}
+
+void gauss3d_separable(const f64* in, usize h, usize w, usize d, ArrayRef<f64> k, f64* tmp1,
+                       f64* tmp2, f64* out) noexcept {
+    const i32 kn = as<i32>(k.size());
+    const i32 half = kn / 2;
+    const usize plane = h * w;
+    for (usize z = 0u; z < d; ++z) {
+        for (usize c = 0u; c < w; ++c) {
+            for (usize r = 0u; r < h; ++r) {
+                f64 s = 0.0;
+                for (i32 j = -half; j <= half; ++j) {
+                    const usize rr = clamp_idx(as<i64>(r) + j, h);
+                    s += k[as<usize>(j + half)] * in[z * plane + c * h + rr];
+                }
+                tmp1[z * plane + c * h + r] = s;
+            }
+        }
+    }
+    for (usize z = 0u; z < d; ++z) {
+        for (usize c = 0u; c < w; ++c) {
+            for (usize r = 0u; r < h; ++r) {
+                f64 s = 0.0;
+                for (i32 j = -half; j <= half; ++j) {
+                    const usize cc = clamp_idx(as<i64>(c) + j, w);
+                    s += k[as<usize>(j + half)] * tmp1[z * plane + cc * h + r];
+                }
+                tmp2[z * plane + c * h + r] = s;
+            }
+        }
+    }
+    for (usize z = 0u; z < d; ++z) {
+        for (usize c = 0u; c < w; ++c) {
+            for (usize r = 0u; r < h; ++r) {
+                f64 s = 0.0;
+                for (i32 j = -half; j <= half; ++j) {
+                    const usize zz = clamp_idx(as<i64>(z) + j, d);
+                    s += k[as<usize>(j + half)] * tmp2[zz * plane + c * h + r];
+                }
+                out[z * plane + c * h + r] = s;
+            }
+        }
+    }
+}
+
+} // namespace
+
+Result<f64> multissim_2d(MatRef<f64> a, MatRef<f64> b, i32 num_scales, ArrayRef<f64> scale_weights,
+                         f64 sigma, f64 dynamic_range, Array<MultiSsimScaleMap2D>* out_maps,
+                         Allocator* alloc) {
+    if (num_scales < 1 || !keel::is_finite(sigma) || !(sigma > 0.0) || !(dynamic_range > 0.0) ||
+        a.empty() || a.rows() != b.rows() || a.cols() != b.cols()) {
+        return ErrorCode::InvalidArgument;
+    }
+    usize th = a.rows();
+    usize tw = a.cols();
+    for (i32 s = 1; s < num_scales; ++s) {
+        if (th <= 1u || tw <= 1u) return ErrorCode::InvalidArgument;
+        th = (th + 1u) / 2u;
+        tw = (tw + 1u) / 2u;
+    }
+
+    ArenaTemp scratch = get_scratch(alloc);
+    Allocator* const sa = scratch.allocator();
+
+    Array<f64> sw = scale_weights.empty() ? default_msssim_weights(num_scales, sa)
+                                          : Array<f64>(scale_weights, sa);
+    if (as<i32>(sw.size()) != num_scales) return ErrorCode::InvalidArgument;
+    f64 sw_sum = 0.0;
+    for (usize i = 0u; i < sw.size(); ++i) {
+        if (sw[i] < 0.0) return ErrorCode::InvalidArgument;
+        sw_sum += sw[i];
+    }
+    if (!(sw_sum > 0.0)) return ErrorCode::InvalidArgument;
+    for (usize i = 0u; i < sw.size(); ++i) sw[i] /= sw_sum;
+
+    const usize fsz = as<usize>(2 * as<i32>(keel::ceil(sigma * 3.0)) + 1);
+    Array<f64> gk_buf(fsz * fsz, 0.0, sa);
+    KEEL_TRY(gaussian_kernel_2d(sigma, MutMatRef<f64>(gk_buf.as_mut_ref(), fsz, fsz)));
+    const MatRef<f64> gk(gk_buf.as_ref(), fsz, fsz);
+
+    const f64 c1 = (0.01 * dynamic_range) * (0.01 * dynamic_range);
+    const f64 c2 = (0.03 * dynamic_range) * (0.03 * dynamic_range);
+
+    usize cur_h = a.rows();
+    usize cur_w = a.cols();
+    Array<f64> cur_a(a.flat(), sa);
+    Array<f64> cur_b(b.flat(), sa);
+
+    if (out_maps) out_maps->clear();
+
+    f64 total_log_score = 0.0;
+    bool has_log = true;
+    f64 total_score = 1.0;
+
+    for (i32 sc = 0; sc < num_scales; ++sc) {
+        const bool last = (sc == num_scales - 1);
+        const usize n_px = cur_h * cur_w;
+
+        Array<f64> mu_a(n_px, 0.0, sa);
+        Array<f64> mu_b(n_px, 0.0, sa);
+        Array<f64> aa(n_px, 0.0, sa);
+        Array<f64> bb(n_px, 0.0, sa);
+        Array<f64> ab(n_px, 0.0, sa);
+        Array<f64> sa2(n_px, 0.0, sa);
+        Array<f64> sb2(n_px, 0.0, sa);
+        Array<f64> sab(n_px, 0.0, sa);
+        Array<f64> smap(n_px, 0.0, alloc);
+
+        for (usize i = 0u; i < n_px; ++i) {
+            aa[i] = cur_a[i] * cur_a[i];
+            bb[i] = cur_b[i] * cur_b[i];
+            ab[i] = cur_a[i] * cur_b[i];
+        }
+        KEEL_TRY(correlate_2d_replicate(MatRef<f64>(cur_a.as_ref(), cur_h, cur_w), gk,
+                                        MutMatRef<f64>(mu_a.as_mut_ref(), cur_h, cur_w)));
+        KEEL_TRY(correlate_2d_replicate(MatRef<f64>(cur_b.as_ref(), cur_h, cur_w), gk,
+                                        MutMatRef<f64>(mu_b.as_mut_ref(), cur_h, cur_w)));
+        KEEL_TRY(correlate_2d_replicate(MatRef<f64>(aa.as_ref(), cur_h, cur_w), gk,
+                                        MutMatRef<f64>(sa2.as_mut_ref(), cur_h, cur_w)));
+        KEEL_TRY(correlate_2d_replicate(MatRef<f64>(bb.as_ref(), cur_h, cur_w), gk,
+                                        MutMatRef<f64>(sb2.as_mut_ref(), cur_h, cur_w)));
+        KEEL_TRY(correlate_2d_replicate(MatRef<f64>(ab.as_ref(), cur_h, cur_w), gk,
+                                        MutMatRef<f64>(sab.as_mut_ref(), cur_h, cur_w)));
+
+        compute_ssim_terms(mu_a.as_ref(), mu_b.as_ref(), sa2.as_ref(), sb2.as_ref(), sab.as_ref(),
+                           c1, c2, last, smap.as_mut_ref());
+
+        const f64 mean_map = mean2(smap.as_ref());
+        const f64 exp_w = sw[as<usize>(sc)];
+        const f64 base = (exp_w != keel::floor(exp_w) && mean_map < 0.0) ? 0.0 : mean_map;
+        total_score *= keel::pow(base, exp_w);
+        if (mean_map > 0.0) {
+            total_log_score += exp_w * keel::log(mean_map);
+        } else {
+            has_log = false;
+        }
+        if (out_maps) {
+            MultiSsimScaleMap2D item(alloc);
+            item.height = cur_h;
+            item.width = cur_w;
+            item.data = keel::move(smap);
+            out_maps->push_back(keel::move(item));
+        }
+        if (!last) {
+            const usize next_h = (cur_h + 1u) / 2u;
+            const usize next_w = (cur_w + 1u) / 2u;
+            Array<f64> next_a(next_h * next_w, 0.0, sa);
+            Array<f64> next_b(next_h * next_w, 0.0, sa);
+            for (usize c = 0u; c < next_w; ++c) {
+                const usize c0 = c * 2u;
+                const usize c1_i = (c0 + 1u < cur_w) ? (c0 + 1u) : (cur_w - 1u);
+                for (usize r = 0u; r < next_h; ++r) {
+                    const usize r0 = r * 2u;
+                    const usize r1_i = (r0 + 1u < cur_h) ? (r0 + 1u) : (cur_h - 1u);
+                    next_a[c * next_h + r] =
+                        0.25 * (cur_a[c0 * cur_h + r0] + cur_a[c0 * cur_h + r1_i] +
+                                cur_a[c1_i * cur_h + r0] + cur_a[c1_i * cur_h + r1_i]);
+                    next_b[c * next_h + r] =
+                        0.25 * (cur_b[c0 * cur_h + r0] + cur_b[c0 * cur_h + r1_i] +
+                                cur_b[c1_i * cur_h + r0] + cur_b[c1_i * cur_h + r1_i]);
+                }
+            }
+            cur_h = next_h;
+            cur_w = next_w;
+            cur_a = keel::move(next_a);
+            cur_b = keel::move(next_b);
+        }
+    }
+    return has_log ? keel::exp(total_log_score) : total_score;
+}
+
+Result<f64> multissim_3d(VolRef<f64> a, VolRef<f64> b, i32 num_scales, ArrayRef<f64> scale_weights,
+                         f64 sigma, f64 dynamic_range, Array<MultiSsimScaleMap3D>* out_maps,
+                         Allocator* alloc) {
+    if (num_scales < 1 || !keel::is_finite(sigma) || !(sigma > 0.0) || !(dynamic_range > 0.0) ||
+        a.empty() || a.extent(0) != b.extent(0) || a.extent(1) != b.extent(1) ||
+        a.extent(2) != b.extent(2)) {
+        return ErrorCode::InvalidArgument;
+    }
+    usize th = a.extent(0);
+    usize tw = a.extent(1);
+    usize td = a.extent(2);
+    for (i32 s = 1; s < num_scales; ++s) {
+        if (th <= 1u || tw <= 1u || td <= 1u) return ErrorCode::InvalidArgument;
+        th = (th + 1u) / 2u;
+        tw = (tw + 1u) / 2u;
+        td = (td + 1u) / 2u;
+    }
+
+    ArenaTemp scratch = get_scratch(alloc);
+    Allocator* const sa = scratch.allocator();
+
+    Array<f64> sw = scale_weights.empty() ? default_msssim_weights(num_scales, sa)
+                                          : Array<f64>(scale_weights, sa);
+    if (as<i32>(sw.size()) != num_scales) return ErrorCode::InvalidArgument;
+    f64 sw_sum = 0.0;
+    for (usize i = 0u; i < sw.size(); ++i) {
+        if (sw[i] < 0.0) return ErrorCode::InvalidArgument;
+        sw_sum += sw[i];
+    }
+    if (!(sw_sum > 0.0)) return ErrorCode::InvalidArgument;
+    for (usize i = 0u; i < sw.size(); ++i) sw[i] /= sw_sum;
+
+    const i32 fsz_i = 2 * as<i32>(keel::ceil(sigma * 3.0)) + 1;
+    const usize fsz = as<usize>(fsz_i);
+    Array<f64> gk1d(fsz, 0.0, sa);
+    const f64 half = as<f64>(fsz_i - 1) * 0.5;
+    f64 ks = 0.0;
+    for (i32 i = 0; i < fsz_i; ++i) {
+        const f64 x = (as<f64>(i) - half) / sigma;
+        gk1d[as<usize>(i)] = keel::exp(-0.5 * x * x);
+        ks += gk1d[as<usize>(i)];
+    }
+    for (usize i = 0u; i < fsz; ++i) gk1d[i] /= ks;
+
+    const f64 c1 = (0.01 * dynamic_range) * (0.01 * dynamic_range);
+    const f64 c2 = (0.03 * dynamic_range) * (0.03 * dynamic_range);
+
+    usize cur_h = a.extent(0);
+    usize cur_w = a.extent(1);
+    usize cur_d = a.extent(2);
+    Array<f64> cur_a(a.flat(), sa);
+    Array<f64> cur_b(b.flat(), sa);
+
+    if (out_maps) out_maps->clear();
+
+    f64 total_log_score = 0.0;
+    bool has_log = true;
+    f64 total_score = 1.0;
+
+    for (i32 sc = 0; sc < num_scales; ++sc) {
+        const bool last = (sc == num_scales - 1);
+        const usize n_px = cur_h * cur_w * cur_d;
+
+        Array<f64> tmp1(n_px, 0.0, sa);
+        Array<f64> tmp2(n_px, 0.0, sa);
+        Array<f64> mu_a(n_px, 0.0, sa);
+        Array<f64> mu_b(n_px, 0.0, sa);
+        Array<f64> aa(n_px, 0.0, sa);
+        Array<f64> bb(n_px, 0.0, sa);
+        Array<f64> ab(n_px, 0.0, sa);
+        Array<f64> sa2(n_px, 0.0, sa);
+        Array<f64> sb2(n_px, 0.0, sa);
+        Array<f64> sab(n_px, 0.0, sa);
+        Array<f64> smap(n_px, 0.0, alloc);
+
+        for (usize i = 0u; i < n_px; ++i) {
+            aa[i] = cur_a[i] * cur_a[i];
+            bb[i] = cur_b[i] * cur_b[i];
+            ab[i] = cur_a[i] * cur_b[i];
+        }
+        gauss3d_separable(cur_a.data(), cur_h, cur_w, cur_d, gk1d.as_ref(), tmp1.data(),
+                          tmp2.data(), mu_a.data());
+        gauss3d_separable(cur_b.data(), cur_h, cur_w, cur_d, gk1d.as_ref(), tmp1.data(),
+                          tmp2.data(), mu_b.data());
+        gauss3d_separable(aa.data(), cur_h, cur_w, cur_d, gk1d.as_ref(), tmp1.data(), tmp2.data(),
+                          sa2.data());
+        gauss3d_separable(bb.data(), cur_h, cur_w, cur_d, gk1d.as_ref(), tmp1.data(), tmp2.data(),
+                          sb2.data());
+        gauss3d_separable(ab.data(), cur_h, cur_w, cur_d, gk1d.as_ref(), tmp1.data(), tmp2.data(),
+                          sab.data());
+
+        compute_ssim_terms(mu_a.as_ref(), mu_b.as_ref(), sa2.as_ref(), sb2.as_ref(), sab.as_ref(),
+                           c1, c2, last, smap.as_mut_ref());
+
+        const f64 mean_map = mean2(smap.as_ref());
+        const f64 exp_w = sw[as<usize>(sc)];
+        const f64 base = (exp_w != keel::floor(exp_w) && mean_map < 0.0) ? 0.0 : mean_map;
+        total_score *= keel::pow(base, exp_w);
+        if (mean_map > 0.0) {
+            total_log_score += exp_w * keel::log(mean_map);
+        } else {
+            has_log = false;
+        }
+        if (out_maps) {
+            MultiSsimScaleMap3D item(alloc);
+            item.height = cur_h;
+            item.width = cur_w;
+            item.depth = cur_d;
+            item.data = keel::move(smap);
+            out_maps->push_back(keel::move(item));
+        }
+        if (!last) {
+            const usize next_h = (cur_h + 1u) / 2u;
+            const usize next_w = (cur_w + 1u) / 2u;
+            const usize next_d = (cur_d + 1u) / 2u;
+            const usize cur_plane = cur_h * cur_w;
+            const usize next_plane = next_h * next_w;
+            Array<f64> next_a(next_plane * next_d, 0.0, sa);
+            Array<f64> next_b(next_plane * next_d, 0.0, sa);
+            for (usize z = 0u; z < next_d; ++z) {
+                const usize z0 = z * 2u;
+                const usize z1 = (z0 + 1u < cur_d) ? (z0 + 1u) : (cur_d - 1u);
+                for (usize c = 0u; c < next_w; ++c) {
+                    const usize c0 = c * 2u;
+                    const usize c1_i = (c0 + 1u < cur_w) ? (c0 + 1u) : (cur_w - 1u);
+                    for (usize r = 0u; r < next_h; ++r) {
+                        const usize r0 = r * 2u;
+                        const usize r1_i = (r0 + 1u < cur_h) ? (r0 + 1u) : (cur_h - 1u);
+                        auto box8 = [&](const Array<f64>& v) {
+                            return 0.125 *
+                                   (v[z0 * cur_plane + c0 * cur_h + r0] +
+                                    v[z0 * cur_plane + c0 * cur_h + r1_i] +
+                                    v[z0 * cur_plane + c1_i * cur_h + r0] +
+                                    v[z0 * cur_plane + c1_i * cur_h + r1_i] +
+                                    v[z1 * cur_plane + c0 * cur_h + r0] +
+                                    v[z1 * cur_plane + c0 * cur_h + r1_i] +
+                                    v[z1 * cur_plane + c1_i * cur_h + r0] +
+                                    v[z1 * cur_plane + c1_i * cur_h + r1_i]);
+                        };
+                        next_a[z * next_plane + c * next_h + r] = box8(cur_a);
+                        next_b[z * next_plane + c * next_h + r] = box8(cur_b);
+                    }
+                }
+            }
+            cur_h = next_h;
+            cur_w = next_w;
+            cur_d = next_d;
+            cur_a = keel::move(next_a);
+            cur_b = keel::move(next_b);
+        }
+    }
+    return has_log ? keel::exp(total_log_score) : total_score;
+}
+
 } // namespace stem::image

@@ -1588,6 +1588,42 @@ void test_simd_and_fast_paths() {
         }
         CHECK(canny_edges > usize{100});
     }
+
+    // 6. corr2, multissim_2d/3d, generate_colormap, colorangle_rgb, im2col_sliding
+    {
+        const f64 a[4] = {1.0, 2.0, 3.0, 4.0};
+        const f64 b[4] = {2.0, 4.0, 6.0, 8.0};
+        CHECK_NEAR(im::corr2(a, b), 1.0, 1e-14);
+
+        Array<f64> img2d(16 * 16, 0.5);
+        const auto ms2 = im::multissim_2d(mref(img2d, 16, 16), mref(img2d, 16, 16), 3, {}, 1.5, 1.0);
+        CHECK(ms2.is_ok());
+        CHECK_NEAR(*ms2, 1.0, 1e-12);
+
+        Array<f64> vol3d(8 * 8 * 8, 0.5);
+        const auto ms3 = im::multissim_3d(VolRef<f64>(vol3d.as_ref(), 8u, 8u, 8u),
+                                          VolRef<f64>(vol3d.as_ref(), 8u, 8u, 8u), 2, {}, 1.5, 1.0);
+        CHECK(ms3.is_ok());
+        CHECK_NEAR(*ms3, 1.0, 1e-12);
+
+        f64 cmap[24]{};
+        CHECK(im::generate_colormap(im::ColormapKind::Bone, mmref(cmap, 8, 3)).is_ok());
+        CHECK_NEAR(cmap[7], 1.0, 1e-12);
+
+        const f64 rgb1[3] = {1.0, 0.0, 0.0};
+        const f64 rgb2[3] = {0.0, 1.0, 0.0};
+        f64 ang[1]{};
+        CHECK(im::colorangle_rgb(rgb1, rgb2, ang).is_ok());
+        CHECK_NEAR(ang[0], 90.0, 1e-12);
+
+        const f64 src6[6] = {1, 2, 3, 4, 5, 6}; // 3x2
+        f64 cols4[4]{}; // 2x2 sliding -> 4x1? (3-2+1)*(2-2+1) = 2 cols of height 4 => 8
+        f64 cols8[8]{};
+        im::im2col_sliding(src6, cols8, 3u, 2u, 2u, 2u);
+        (void)cols4;
+        CHECK_NEAR(cols8[0], 1.0, 1e-15);
+        CHECK_NEAR(cols8[7], 6.0, 1e-15);
+    }
 }
 
 void dump_ref_vec(const char* key, ArrayRef<f64> v) {

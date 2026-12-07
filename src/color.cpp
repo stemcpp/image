@@ -1239,4 +1239,606 @@ Error planar_to_interleaved(VolRef<f32> in_planar, usize row_stride_bytes,
                                            out_interleaved, normalized_integers);
 }
 
+Error rgb_to_ntsc_planar(ArrayRef<f64> r, ArrayRef<f64> g, ArrayRef<f64> b, MutArrayRef<f64> y,
+                         MutArrayRef<f64> i, MutArrayRef<f64> q) noexcept {
+    const usize n = r.size();
+    if (g.size() != n || b.size() != n || y.size() < n || i.size() < n || q.size() < n) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    for (usize k = 0u; k < n; ++k) {
+        const Color3 c = rgb_to_ntsc(r[k], g[k], b[k]);
+        y[k] = c.c0;
+        i[k] = c.c1;
+        q[k] = c.c2;
+    }
+    return Error::ok();
+}
+
+Error ntsc_to_rgb_planar(ArrayRef<f64> y, ArrayRef<f64> i, ArrayRef<f64> q, MutArrayRef<f64> r,
+                         MutArrayRef<f64> g, MutArrayRef<f64> b) noexcept {
+    const usize n = y.size();
+    if (i.size() != n || q.size() != n || r.size() < n || g.size() < n || b.size() < n) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    for (usize k = 0u; k < n; ++k) {
+        const Color3 c = ntsc_to_rgb(y[k], i[k], q[k]);
+        r[k] = c.c0;
+        g[k] = c.c1;
+        b[k] = c.c2;
+    }
+    return Error::ok();
+}
+
+namespace {
+
+inline f64 srgb_to_lin_signed_1(f64 x) noexcept {
+    const f64 s = (x < 0.0) ? -1.0 : 1.0;
+    const f64 ax = keel::abs(x);
+    if (ax < 0.04045) return s * (ax / 12.92);
+    return s * keel::pow((ax + 0.055) / 1.055, 2.4);
+}
+
+inline f64 lin_to_srgb_signed_1(f64 x) noexcept {
+    const f64 s = (x < 0.0) ? -1.0 : 1.0;
+    const f64 ax = keel::abs(x);
+    if (ax <= 0.0031308) return s * (12.92 * ax);
+    return s * (1.055 * keel::pow(ax, 1.0 / 2.4) - 0.055);
+}
+
+inline void wavelength_to_rgb_1(f64 lambda, f64 gamma, f64& r, f64& g, f64& b) noexcept {
+    r = 0.0;
+    g = 0.0;
+    b = 0.0;
+    if (lambda < 380.0 || lambda > 780.0 || keel::is_nan(lambda)) return;
+    if (lambda < 440.0) {
+        r = -(lambda - 440.0) / 60.0;
+        b = 1.0;
+    } else if (lambda < 490.0) {
+        g = (lambda - 440.0) / 50.0;
+        b = 1.0;
+    } else if (lambda < 510.0) {
+        g = 1.0;
+        b = -(lambda - 510.0) / 20.0;
+    } else if (lambda < 580.0) {
+        r = (lambda - 510.0) / 70.0;
+        g = 1.0;
+    } else if (lambda < 645.0) {
+        r = 1.0;
+        g = -(lambda - 645.0) / 65.0;
+    } else {
+        r = 1.0;
+    }
+    f64 factor = 0.0;
+    if (lambda >= 380.0 && lambda < 420.0) {
+        factor = 0.3 + 0.7 * (lambda - 380.0) / 40.0;
+    } else if (lambda <= 700.0) {
+        factor = 1.0;
+    } else if (lambda <= 780.0) {
+        factor = 0.3 + 0.7 * (780.0 - lambda) / 80.0;
+    }
+    r = keel::pow(r * factor, gamma);
+    g = keel::pow(g * factor, gamma);
+    b = keel::pow(b * factor, gamma);
+}
+
+constexpr f64 kParulaRef64[64 * 3] = {
+    0.2422, 0.1504, 0.6603, 0.2504, 0.1650, 0.7076, 0.2578, 0.1818, 0.7511, 0.2647, 0.1978, 0.7952,
+    0.2706, 0.2147, 0.8364, 0.2751, 0.2342, 0.8710, 0.2783, 0.2559, 0.8991, 0.2803, 0.2782, 0.9221,
+    0.2813, 0.3006, 0.9414, 0.2810, 0.3228, 0.9579, 0.2795, 0.3447, 0.9717, 0.2760, 0.3667, 0.9829,
+    0.2699, 0.3892, 0.9906, 0.2602, 0.4123, 0.9952, 0.2440, 0.4358, 0.9988, 0.2206, 0.4603, 0.9973,
+    0.1963, 0.4847, 0.9892, 0.1834, 0.5074, 0.9798, 0.1786, 0.5289, 0.9682, 0.1764, 0.5499, 0.9520,
+    0.1687, 0.5703, 0.9359, 0.1540, 0.5902, 0.9218, 0.1460, 0.6091, 0.9079, 0.1380, 0.6276, 0.8973,
+    0.1248, 0.6459, 0.8883, 0.1113, 0.6635, 0.8763, 0.0952, 0.6798, 0.8598, 0.0689, 0.6948, 0.8394,
+    0.0297, 0.7082, 0.8163, 0.0036, 0.7203, 0.7917, 0.0067, 0.7312, 0.7660, 0.0433, 0.7411, 0.7394,
+    0.0964, 0.7500, 0.7120, 0.1408, 0.7584, 0.6842, 0.1717, 0.7670, 0.6554, 0.1938, 0.7758, 0.6251,
+    0.2161, 0.7843, 0.5923, 0.2470, 0.7918, 0.5567, 0.2906, 0.7973, 0.5188, 0.3406, 0.8008, 0.4789,
+    0.3909, 0.8029, 0.4354, 0.4456, 0.8024, 0.3909, 0.5044, 0.7993, 0.3480, 0.5616, 0.7942, 0.3045,
+    0.6174, 0.7876, 0.2612, 0.6720, 0.7793, 0.2227, 0.7242, 0.7698, 0.1910, 0.7738, 0.7598, 0.1646,
+    0.8203, 0.7498, 0.1535, 0.8634, 0.7406, 0.1596, 0.9035, 0.7330, 0.1774, 0.9393, 0.7288, 0.2100,
+    0.9728, 0.7298, 0.2394, 0.9956, 0.7434, 0.2371, 0.9970, 0.7659, 0.2199, 0.9952, 0.7893, 0.2028,
+    0.9892, 0.8136, 0.1885, 0.9786, 0.8386, 0.1766, 0.9676, 0.8639, 0.1643, 0.9610, 0.8890, 0.1537,
+    0.9597, 0.9135, 0.1423, 0.9628, 0.9373, 0.1265, 0.9691, 0.9606, 0.1064, 0.9769, 0.9839, 0.0805,
+};
+
+} // namespace
+
+Error srgb_to_linear_signed(ArrayRef<f64> in, MutArrayRef<f64> out) noexcept {
+    if (out.size() < in.size()) return Error{ErrorCode::InvalidArgument, 0};
+    for (usize i = 0u; i < in.size(); ++i) out[i] = srgb_to_lin_signed_1(in[i]);
+    return Error::ok();
+}
+
+Error srgb_to_linear_signed(ArrayRef<f32> in, MutArrayRef<f32> out) noexcept {
+    if (out.size() < in.size()) return Error{ErrorCode::InvalidArgument, 0};
+    for (usize i = 0u; i < in.size(); ++i) out[i] = as<f32>(srgb_to_lin_signed_1(as<f64>(in[i])));
+    return Error::ok();
+}
+
+Error linear_to_srgb_signed(ArrayRef<f64> in, MutArrayRef<f64> out) noexcept {
+    if (out.size() < in.size()) return Error{ErrorCode::InvalidArgument, 0};
+    for (usize i = 0u; i < in.size(); ++i) out[i] = lin_to_srgb_signed_1(in[i]);
+    return Error::ok();
+}
+
+Error linear_to_srgb_signed(ArrayRef<f32> in, MutArrayRef<f32> out) noexcept {
+    if (out.size() < in.size()) return Error{ErrorCode::InvalidArgument, 0};
+    for (usize i = 0u; i < in.size(); ++i) out[i] = as<f32>(lin_to_srgb_signed_1(as<f64>(in[i])));
+    return Error::ok();
+}
+
+Error wavelength_to_rgb_planar(ArrayRef<f64> lambda_nm, f64 gamma, MutArrayRef<f64> out_r,
+                               MutArrayRef<f64> out_g, MutArrayRef<f64> out_b) noexcept {
+    const usize n = lambda_nm.size();
+    if (!(gamma >= 0.0 && gamma <= 1.0) || out_r.size() < n || out_g.size() < n ||
+        out_b.size() < n) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    for (usize i = 0u; i < n; ++i) {
+        wavelength_to_rgb_1(lambda_nm[i], gamma, out_r[i], out_g[i], out_b[i]);
+    }
+    return Error::ok();
+}
+
+Error colorangle_rgb(ArrayRef<f64> rgb1_row_major, ArrayRef<f64> rgb2_row_major,
+                     MutArrayRef<f64> out_deg) noexcept {
+    if ((rgb1_row_major.size() % 3u) != 0u || (rgb2_row_major.size() % 3u) != 0u) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    const usize na = rgb1_row_major.size() / 3u;
+    const usize nb = rgb2_row_major.size() / 3u;
+    if (na != nb && na != 1u && nb != 1u) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    const usize n = keel::max(na, nb);
+    if (out_deg.size() < n) return Error{ErrorCode::InvalidArgument, 0};
+    for (usize i = 0u; i < n; ++i) {
+        const f64* ai = &rgb1_row_major[(na == 1u ? 0u : i) * 3u];
+        const f64* bi = &rgb2_row_major[(nb == 1u ? 0u : i) * 3u];
+        const f64 dot_v = ai[0] * bi[0] + ai[1] * bi[1] + ai[2] * bi[2];
+        const f64 nrm_a = keel::sqrt(ai[0] * ai[0] + ai[1] * ai[1] + ai[2] * ai[2]);
+        const f64 nrm_b = keel::sqrt(bi[0] * bi[0] + bi[1] * bi[1] + bi[2] * bi[2]);
+        if (nrm_a == 0.0 && nrm_b == 0.0) {
+            out_deg[i] = 0.0;
+        } else if (nrm_a == 0.0 || nrm_b == 0.0) {
+            out_deg[i] = Limits<f64>::quiet_nan();
+        } else {
+            const f64 c = keel::clamp(dot_v / (nrm_a * nrm_b), -1.0, 1.0);
+            out_deg[i] = keel::acos(c) * (180.0 / keel::kPi);
+        }
+    }
+    return Error::ok();
+}
+
+Error generate_colormap(ColormapKind kind, MutMatRef<f64> out_nx3, Allocator* alloc) {
+    const usize n = out_nx3.rows();
+    if (out_nx3.cols() != 3u) return Error{ErrorCode::InvalidArgument, 0};
+    if (n == 0u) return Error::ok();
+    f64* od = out_nx3.data();
+    const i32 ni = as<i32>(n);
+
+    switch (kind) {
+        case ColormapKind::Gray: {
+            if (n == 1u) {
+                od[0] = 0.0;
+                od[1] = 0.0;
+                od[2] = 0.0;
+                return Error::ok();
+            }
+            const f64 inv = 1.0 / as<f64>(n - 1u);
+            for (usize i = 0u; i < n; ++i) {
+                const f64 v = as<f64>(i) * inv;
+                od[0u * n + i] = v;
+                od[1u * n + i] = v;
+                od[2u * n + i] = v;
+            }
+            return Error::ok();
+        }
+        case ColormapKind::Hot: {
+            if (n == 1u) {
+                od[0] = 1.0;
+                od[1] = 1.0;
+                od[2] = 1.0;
+                return Error::ok();
+            }
+            if (n == 2u) {
+                od[0] = 1.0;
+                od[1] = 1.0;
+                od[2] = 1.0;
+                od[3] = 1.0;
+                od[4] = 0.5;
+                od[5] = 1.0;
+                return Error::ok();
+            }
+            const i32 idx = as<i32>(keel::floor(0.375 * as<f64>(ni)));
+            for (i32 i = 0; i < ni; ++i) {
+                const usize ui = as<usize>(i);
+                od[0u * n + ui] = (i < idx) ? (as<f64>(i + 1) / as<f64>(idx)) : 1.0;
+                od[1u * n + ui] = (i < idx)       ? 0.0
+                                  : (i < 2 * idx) ? (as<f64>(i - idx + 1) / as<f64>(idx))
+                                                  : 1.0;
+                od[2u * n + ui] =
+                    (i < 2 * idx) ? 0.0 : (as<f64>(i - 2 * idx + 1) / as<f64>(ni - 2 * idx));
+            }
+            return Error::ok();
+        }
+        case ColormapKind::Cool: {
+            if (n == 1u) {
+                od[0] = 0.0;
+                od[1] = 1.0;
+                od[2] = 1.0;
+                return Error::ok();
+            }
+            const f64 inv = 1.0 / as<f64>(n - 1u);
+            for (usize i = 0u; i < n; ++i) {
+                const f64 r = as<f64>(i) * inv;
+                od[0u * n + i] = r;
+                od[1u * n + i] = 1.0 - r;
+                od[2u * n + i] = 1.0;
+            }
+            return Error::ok();
+        }
+        case ColormapKind::Spring: {
+            if (n == 1u) {
+                od[0] = 1.0;
+                od[1] = 0.0;
+                od[2] = 1.0;
+                return Error::ok();
+            }
+            const f64 inv = 1.0 / as<f64>(n - 1u);
+            for (usize i = 0u; i < n; ++i) {
+                const f64 g = as<f64>(i) * inv;
+                od[0u * n + i] = 1.0;
+                od[1u * n + i] = g;
+                od[2u * n + i] = 1.0 - g;
+            }
+            return Error::ok();
+        }
+        case ColormapKind::Summer: {
+            if (n == 1u) {
+                od[0] = 0.0;
+                od[1] = 0.5;
+                od[2] = 0.4;
+                return Error::ok();
+            }
+            const f64 inv = 1.0 / as<f64>(n - 1u);
+            for (usize i = 0u; i < n; ++i) {
+                const f64 r = as<f64>(i) * inv;
+                od[0u * n + i] = r;
+                od[1u * n + i] = 0.5 + 0.5 * r;
+                od[2u * n + i] = 0.4;
+            }
+            return Error::ok();
+        }
+        case ColormapKind::Autumn: {
+            if (n == 1u) {
+                od[0] = 1.0;
+                od[1] = 0.0;
+                od[2] = 0.0;
+                return Error::ok();
+            }
+            const f64 inv = 1.0 / as<f64>(n - 1u);
+            for (usize i = 0u; i < n; ++i) {
+                od[0u * n + i] = 1.0;
+                od[1u * n + i] = as<f64>(i) * inv;
+                od[2u * n + i] = 0.0;
+            }
+            return Error::ok();
+        }
+        case ColormapKind::Winter: {
+            if (n == 1u) {
+                od[0] = 0.0;
+                od[1] = 0.0;
+                od[2] = 1.0;
+                return Error::ok();
+            }
+            const f64 inv = 1.0 / as<f64>(n - 1u);
+            for (usize i = 0u; i < n; ++i) {
+                const f64 g = as<f64>(i) * inv;
+                od[0u * n + i] = 0.0;
+                od[1u * n + i] = g;
+                od[2u * n + i] = 1.0 - 0.5 * g;
+            }
+            return Error::ok();
+        }
+        case ColormapKind::Copper: {
+            if (n == 1u) {
+                od[0] = 0.0;
+                od[1] = 0.0;
+                od[2] = 0.0;
+                return Error::ok();
+            }
+            const f64 inv = 1.0 / as<f64>(n - 1u);
+            for (usize i = 0u; i < n; ++i) {
+                const f64 x = as<f64>(i) * inv;
+                od[0u * n + i] = keel::min(1.0, 1.25 * x);
+                od[1u * n + i] = 0.7812 * x;
+                od[2u * n + i] = 0.4975 * x;
+            }
+            return Error::ok();
+        }
+        case ColormapKind::Pink: {
+            if (n == 1u) {
+                const f64 v = keel::sqrt(1.0 / 3.0);
+                od[0] = v;
+                od[1] = v;
+                od[2] = v;
+                return Error::ok();
+            }
+            if (n == 2u) {
+                const f64 s = keel::sqrt(1.0 / 3.0);
+                const f64 s2 = keel::sqrt(1.0 / 6.0);
+                od[0] = s;
+                od[1] = 1.0;
+                od[2] = s;
+                od[3] = 1.0;
+                od[4] = s2;
+                od[5] = 1.0;
+                return Error::ok();
+            }
+            ArenaTemp scratch = get_scratch(alloc);
+            Allocator* const sa = scratch.allocator();
+            const i32 idx = as<i32>(keel::floor(0.375 * as<f64>(ni)));
+            const f64 base = 1.0 / (3.0 * as<f64>(idx));
+            const f64 inv = 1.0 / as<f64>(n - 1u);
+            Array<f64> r(n, 0.0, sa);
+            Array<f64> g(n, 0.0, sa);
+            Array<f64> b(n, 0.0, sa);
+            const f64 r_end = (2.0 / 3.0) * as<f64>(idx - 1) * inv + 1.0 / 3.0;
+            if (idx == 1) {
+                r[0] = base;
+            } else {
+                for (i32 i = 0; i < idx; ++i) {
+                    r[as<usize>(i)] = base + (r_end - base) * as<f64>(i) / as<f64>(idx - 1);
+                }
+            }
+            for (i32 i = idx; i < ni; ++i) {
+                r[as<usize>(i)] = (2.0 / 3.0) * as<f64>(i) * inv + 1.0 / 3.0;
+            }
+            for (i32 i = 0; i < idx; ++i) {
+                g[as<usize>(i)] = (2.0 / 3.0) * as<f64>(i) * inv;
+            }
+            {
+                const f64 a = (2.0 / 3.0) * as<f64>(idx - 1) * inv;
+                const f64 bb = (2.0 / 3.0) * as<f64>(2 * idx - 1) * inv + 1.0 / 3.0;
+                const i32 len = idx + 1;
+                for (i32 j = 0; j < len; ++j) {
+                    const i32 pos = idx - 1 + j;
+                    if (pos >= 0 && pos < ni) {
+                        g[as<usize>(pos)] = a + (bb - a) * as<f64>(j) / as<f64>(len - 1);
+                    }
+                }
+            }
+            for (i32 i = 2 * idx; i < ni; ++i) {
+                g[as<usize>(i)] = (2.0 / 3.0) * as<f64>(i) * inv + 1.0 / 3.0;
+            }
+            const i32 upto = keel::min(2 * idx, ni);
+            for (i32 i = 0; i < upto; ++i) {
+                b[as<usize>(i)] = (2.0 / 3.0) * as<f64>(i) * inv;
+            }
+            {
+                const i32 b_start = 2 * idx - 1;
+                if (b_start >= 0 && b_start < ni) {
+                    const i32 len = ni - 2 * idx + 1;
+                    const f64 a = (2.0 / 3.0) * as<f64>(b_start) * inv;
+                    for (i32 j = 0; j < len; ++j) {
+                        const i32 pos = b_start + j;
+                        if (pos >= ni) break;
+                        b[as<usize>(pos)] = a + (1.0 - a) * as<f64>(j) / as<f64>(len - 1);
+                    }
+                }
+            }
+            for (usize i = 0u; i < n; ++i) {
+                od[0u * n + i] = keel::sqrt(r[i]);
+                od[1u * n + i] = keel::sqrt(g[i]);
+                od[2u * n + i] = keel::sqrt(b[i]);
+            }
+            return Error::ok();
+        }
+        case ColormapKind::Bone: {
+            if (n == 1u) {
+                od[0] = 0.125;
+                od[1] = 0.125;
+                od[2] = 0.125;
+                return Error::ok();
+            }
+            if (n == 2u) {
+                od[0] = 0.0625;
+                od[1] = 1.0;
+                od[2] = 0.125;
+                od[3] = 1.0;
+                od[4] = 0.125;
+                od[5] = 1.0;
+                return Error::ok();
+            }
+            ArenaTemp scratch = get_scratch(alloc);
+            Allocator* const sa = scratch.allocator();
+            const f64 inv = 1.0 / as<f64>(n - 1u);
+            auto x = [inv](i32 i) { return as<f64>(i) * inv; };
+            Array<f64> r(n, 0.0, sa);
+            Array<f64> g(n, 0.0, sa);
+            Array<f64> b(n, 0.0, sa);
+
+            const i32 idx_r = as<i32>(keel::floor(0.75 * as<f64>(ni)));
+            const i32 nel_r = ni - idx_r + 1;
+            const i32 rem8 = ni % 8;
+            f64 base_r = 0.0;
+            if (rem8 == 2 || rem8 == 4) {
+                base_r = 1.0 / (16.0 + 2.0 * as<f64>(ni - rem8));
+            } else if (rem8 == 5 || rem8 == 7) {
+                base_r = 1.0 / (24.0 + 2.0 * as<f64>(ni - rem8));
+            }
+            for (i32 i = 0; i < idx_r; ++i) r[as<usize>(i)] = 0.875 * x(i);
+            {
+                const f64 a = 0.875 * x(idx_r - 1) + base_r;
+                for (i32 j = 0; j < nel_r; ++j) {
+                    const i32 pos = idx_r - 1 + j;
+                    if (pos >= 0 && pos < ni) {
+                        r[as<usize>(pos)] = a + (1.0 - a) * as<f64>(j) / as<f64>(nel_r - 1);
+                    }
+                }
+            }
+            const i32 idx_g = as<i32>(keel::floor(0.375 * as<f64>(ni)));
+            for (i32 i = 0; i < idx_g; ++i) g[as<usize>(i)] = 0.875 * x(i);
+            {
+                const i32 len = idx_g + 1;
+                const f64 a = 0.875 * x(idx_g - 1);
+                const f64 bb = 0.875 * x(2 * idx_g - 1) + 0.125;
+                for (i32 j = 0; j < len; ++j) {
+                    const i32 pos = idx_g - 1 + j;
+                    if (pos >= 0 && pos < ni) {
+                        g[as<usize>(pos)] = a + (bb - a) * as<f64>(j) / as<f64>(len - 1);
+                    }
+                }
+            }
+            for (i32 i = 2 * idx_g; i < ni; ++i) g[as<usize>(i)] = 0.875 * x(i) + 0.125;
+            {
+                const f64 a = 1.0 / (8.0 * as<f64>(idx_g));
+                const f64 bb = 0.875 * x(idx_g - 1) + 0.125;
+                for (i32 j = 0; j < idx_g; ++j) {
+                    if (j < ni) {
+                        b[as<usize>(j)] = a + (bb - a) * as<f64>(j) / as<f64>(idx_g - 1);
+                    }
+                }
+            }
+            for (i32 i = idx_g - 1; i < ni; ++i) b[as<usize>(i)] = 0.875 * x(i) + 0.125;
+            for (usize i = 0u; i < n; ++i) {
+                od[0u * n + i] = r[i];
+                od[1u * n + i] = g[i];
+                od[2u * n + i] = b[i];
+            }
+            return Error::ok();
+        }
+        case ColormapKind::Hsv: {
+            if (n == 1u) {
+                od[0] = 1.0;
+                od[1] = 0.0;
+                od[2] = 0.0;
+                return Error::ok();
+            }
+            const f64 inv = 1.0 / as<f64>(n);
+            for (usize i = 0u; i < n; ++i) {
+                const Color3 c = hsv_to_rgb(as<f64>(i) * inv, 1.0, 1.0);
+                od[0u * n + i] = c.c0;
+                od[1u * n + i] = c.c1;
+                od[2u * n + i] = c.c2;
+            }
+            return Error::ok();
+        }
+        case ColormapKind::Flag: {
+            static constexpr f64 kFlag[4][3] = {
+                {1.0, 0.0, 0.0}, {1.0, 1.0, 1.0}, {0.0, 0.0, 1.0}, {0.0, 0.0, 0.0}};
+            for (usize i = 0u; i < n; ++i) {
+                const usize k = i % 4u;
+                od[0u * n + i] = kFlag[k][0];
+                od[1u * n + i] = kFlag[k][1];
+                od[2u * n + i] = kFlag[k][2];
+            }
+            return Error::ok();
+        }
+        case ColormapKind::Prism: {
+            static constexpr f64 kPrism[6][3] = {{1.0, 0.0, 0.0},       {1.0, 0.5, 0.0},
+                                                 {1.0, 1.0, 0.0},       {0.0, 1.0, 0.0},
+                                                 {0.0, 0.0, 1.0},       {2.0 / 3.0, 0.0, 1.0}};
+            for (usize i = 0u; i < n; ++i) {
+                const usize k = i % 6u;
+                od[0u * n + i] = kPrism[k][0];
+                od[1u * n + i] = kPrism[k][1];
+                od[2u * n + i] = kPrism[k][2];
+            }
+            return Error::ok();
+        }
+        case ColormapKind::Lines: {
+            if (n == 1u) {
+                od[0] = 0.0;
+                od[1] = 0.0;
+                od[2] = 1.0;
+                return Error::ok();
+            }
+            static constexpr f64 kLines[7][3] = {{0.066, 0.443, 0.745}, {0.866, 0.329, 0.000},
+                                                 {0.929, 0.694, 0.125}, {0.521, 0.086, 0.819},
+                                                 {0.231, 0.666, 0.196}, {0.184, 0.745, 0.937},
+                                                 {0.819, 0.015, 0.545}};
+            for (usize i = 0u; i < n; ++i) {
+                const usize k = i % 7u;
+                od[0u * n + i] = kLines[k][0];
+                od[1u * n + i] = kLines[k][1];
+                od[2u * n + i] = kLines[k][2];
+            }
+            return Error::ok();
+        }
+        case ColormapKind::White: {
+            keel::fill_n(od, 3u * n, 1.0);
+            return Error::ok();
+        }
+        case ColormapKind::Jet: {
+            keel::fill_n(od, 3u * n, 0.0);
+            const i32 q = (ni + 3) / 4;
+            const i32 ulen = 3 * q - 1;
+            auto u_at = [q](i32 i) -> f64 {
+                if (i <= q) return as<f64>(i) / as<f64>(q);
+                if (i <= 2 * q - 1) return 1.0;
+                return as<f64>(3 * q - i) / as<f64>(q);
+            };
+            const i32 gbase = (q + 1) / 2 - ((ni % 4 == 1) ? 1 : 0);
+            i32 rcount = 0;
+            i32 gcount = 0;
+            i32 bcount = 0;
+            for (i32 k = 1; k <= ulen; ++k) {
+                const i32 g_i = gbase + k;
+                const i32 r_i = g_i + q;
+                const i32 b_i = g_i - q;
+                if (r_i >= 1 && r_i <= ni) {
+                    ++rcount;
+                    od[0u * n + as<usize>(r_i - 1)] = u_at(rcount);
+                }
+                if (g_i >= 1 && g_i <= ni) {
+                    ++gcount;
+                    od[1u * n + as<usize>(g_i - 1)] = u_at(gcount);
+                }
+                if (b_i >= 1 && b_i <= ni) ++bcount;
+            }
+            i32 bsofar = 0;
+            for (i32 k = 1; k <= ulen; ++k) {
+                const i32 g_i = gbase + k;
+                const i32 b_i = g_i - q;
+                if (b_i >= 1 && b_i <= ni) {
+                    ++bsofar;
+                    od[2u * n + as<usize>(b_i - 1)] = u_at(ulen - bcount + bsofar);
+                }
+            }
+            return Error::ok();
+        }
+        case ColormapKind::Parula: {
+            if (n == 1u) {
+                od[0] = kParulaRef64[0];
+                od[1] = kParulaRef64[1];
+                od[2] = kParulaRef64[2];
+                return Error::ok();
+            }
+            for (usize i = 0u; i < n; ++i) {
+                const f64 t = as<f64>(i) / as<f64>(n - 1u);
+                const f64 src = t * 63.0;
+                i32 lo = as<i32>(keel::floor(src));
+                i32 hi = lo + 1;
+                if (hi > 63) {
+                    hi = 63;
+                    lo = 62;
+                }
+                if (lo < 0) {
+                    lo = 0;
+                    hi = 1;
+                }
+                const f64 a = src - as<f64>(lo);
+                for (usize ch = 0u; ch < 3u; ++ch) {
+                    od[ch * n + i] =
+                        (1.0 - a) * kParulaRef64[as<usize>(lo) * 3u + ch] +
+                        a * kParulaRef64[as<usize>(hi) * 3u + ch];
+                }
+            }
+            return Error::ok();
+        }
+    }
+    return Error{ErrorCode::InvalidArgument, 0};
+}
+
 } // namespace stem::image

@@ -1550,4 +1550,160 @@ enum class GeodesicMetric : u8 {
 [[nodiscard]] Result<i32> watershed_2d(MatRef<f64> img, i32 conn, MutMatRef<i32> out_labels,
                                        Allocator* alloc = nullptr);
 
+// ============================================================================
+// Multi-Scale SSIM, 2D Correlation, Extended Planar Color / Colormaps & Block Rearrangement
+// ============================================================================
+
+[[nodiscard]] f64 corr2(ArrayRef<f64> a, ArrayRef<f64> b) noexcept;
+
+struct MultiSsimScaleMap2D {
+    usize height = 0;
+    usize width = 0;
+    Array<f64> data;
+
+    MultiSsimScaleMap2D() noexcept = default;
+    explicit MultiSsimScaleMap2D(Allocator* alloc) noexcept : data(alloc) {}
+};
+
+struct MultiSsimScaleMap3D {
+    usize height = 0;
+    usize width = 0;
+    usize depth = 0;
+    Array<f64> data;
+
+    MultiSsimScaleMap3D() noexcept = default;
+    explicit MultiSsimScaleMap3D(Allocator* alloc) noexcept : data(alloc) {}
+};
+
+[[nodiscard]] Result<f64> multissim_2d(MatRef<f64> a, MatRef<f64> b, i32 num_scales,
+                                       ArrayRef<f64> scale_weights, f64 sigma, f64 dynamic_range,
+                                       Array<MultiSsimScaleMap2D>* out_maps = nullptr,
+                                       Allocator* alloc = nullptr);
+
+[[nodiscard]] Result<f64> multissim_3d(VolRef<f64> a, VolRef<f64> b, i32 num_scales,
+                                       ArrayRef<f64> scale_weights, f64 sigma, f64 dynamic_range,
+                                       Array<MultiSsimScaleMap3D>* out_maps = nullptr,
+                                       Allocator* alloc = nullptr);
+
+[[nodiscard]] Error rgb_to_ntsc_planar(ArrayRef<f64> r, ArrayRef<f64> g, ArrayRef<f64> b,
+                                       MutArrayRef<f64> y, MutArrayRef<f64> i,
+                                       MutArrayRef<f64> q) noexcept;
+[[nodiscard]] Error ntsc_to_rgb_planar(ArrayRef<f64> y, ArrayRef<f64> i, ArrayRef<f64> q,
+                                       MutArrayRef<f64> r, MutArrayRef<f64> g,
+                                       MutArrayRef<f64> b) noexcept;
+
+[[nodiscard]] Error srgb_to_linear_signed(ArrayRef<f64> in, MutArrayRef<f64> out) noexcept;
+[[nodiscard]] Error srgb_to_linear_signed(ArrayRef<f32> in, MutArrayRef<f32> out) noexcept;
+[[nodiscard]] Error linear_to_srgb_signed(ArrayRef<f64> in, MutArrayRef<f64> out) noexcept;
+[[nodiscard]] Error linear_to_srgb_signed(ArrayRef<f32> in, MutArrayRef<f32> out) noexcept;
+
+[[nodiscard]] Error wavelength_to_rgb_planar(ArrayRef<f64> lambda_nm, f64 gamma,
+                                             MutArrayRef<f64> out_r, MutArrayRef<f64> out_g,
+                                             MutArrayRef<f64> out_b) noexcept;
+
+/// Angular color difference in degrees between row-major RGB triplets (`rgb1.size() == 3*n1`,
+/// `rgb2.size() == 3*n2`, broadcasting when `n1 == 1` or `n2 == 1`).
+[[nodiscard]] Error colorangle_rgb(ArrayRef<f64> rgb1_row_major, ArrayRef<f64> rgb2_row_major,
+                                   MutArrayRef<f64> out_deg) noexcept;
+
+enum class ColormapKind : u8 {
+    Gray = 0,
+    Hot,
+    Cool,
+    Spring,
+    Summer,
+    Autumn,
+    Winter,
+    Copper,
+    Pink,
+    Bone,
+    Hsv,
+    Flag,
+    Prism,
+    Lines,
+    White,
+    Jet,
+    Parula,
+};
+
+[[nodiscard]] Error generate_colormap(ColormapKind kind, MutMatRef<f64> out_nx3,
+                                      Allocator* alloc = nullptr);
+
+template <typename T>
+inline void im2col_sliding(const T* ad, T* bd, usize h, usize w, usize m, usize n) noexcept {
+    if (h < m || w < n || m == 0u || n == 0u) return;
+    const usize out_h = m * n;
+    const usize hp = h - m + 1u;
+    const usize wp = w - n + 1u;
+    usize col = 0u;
+    for (usize c0 = 0u; c0 < wp; ++c0) {
+        for (usize r0 = 0u; r0 < hp; ++r0) {
+            usize off = col * out_h;
+            for (usize bc = 0u; bc < n; ++bc) {
+                const usize a_col = (c0 + bc) * h;
+                for (usize br = 0u; br < m; ++br) {
+                    bd[off++] = ad[a_col + r0 + br];
+                }
+            }
+            ++col;
+        }
+    }
+}
+
+template <typename T>
+inline void im2col_distinct(const T* ad, T* bd, usize h, usize w, usize m, usize n) noexcept {
+    if (h == 0u || w == 0u || m == 0u || n == 0u) return;
+    const usize out_h = m * n;
+    const usize hb = (h + m - 1u) / m;
+    const usize wb = (w + n - 1u) / n;
+    usize col = 0u;
+    for (usize bj = 0u; bj < wb; ++bj) {
+        for (usize bi = 0u; bi < hb; ++bi) {
+            usize off = col * out_h;
+            for (usize bc = 0u; bc < n; ++bc) {
+                const usize cc = bj * n + bc;
+                if (cc >= w) {
+                    off += m;
+                    continue;
+                }
+                const usize a_col = cc * h;
+                for (usize br = 0u; br < m; ++br) {
+                    const usize rr = bi * m + br;
+                    if (rr < h) bd[off] = ad[a_col + rr];
+                    ++off;
+                }
+            }
+            ++col;
+        }
+    }
+}
+
+template <typename T>
+inline void col2im_distinct(const T* bd, T* ad, usize mm, usize nn, usize m, usize n) noexcept {
+    if (mm == 0u || nn == 0u || m == 0u || n == 0u) return;
+    const usize hb = (mm + m - 1u) / m;
+    const usize wb = (nn + n - 1u) / n;
+    const usize out_h = m * n;
+    usize col = 0u;
+    for (usize bj = 0u; bj < wb; ++bj) {
+        for (usize bi = 0u; bi < hb; ++bi) {
+            usize off = col * out_h;
+            for (usize bc = 0u; bc < n; ++bc) {
+                const usize cc = bj * n + bc;
+                if (cc >= nn) {
+                    off += m;
+                    continue;
+                }
+                const usize a_col = cc * mm;
+                for (usize br = 0u; br < m; ++br) {
+                    const usize rr = bi * m + br;
+                    if (rr < mm) ad[a_col + rr] = bd[off];
+                    ++off;
+                }
+            }
+            ++col;
+        }
+    }
+}
+
 } // namespace stem::image
