@@ -19,8 +19,6 @@ namespace stem::image {
 
 namespace {
 
-constexpr f64 kPi = 3.14159265358979323846;
-
 struct GridPt {
     i32 r = 0;
     i32 c = 0;
@@ -788,7 +786,7 @@ Result<StrelMask> strel_disk(f64 radius, i32 n_periodic, Allocator* alloc) {
         nb = 8;
     }
 
-    const f64 theta = kPi / (2.0 * as<f64>(n_periodic));
+    const f64 theta = keel::kPi / (2.0 * as<f64>(n_periodic));
     const f64 k = 2.0 * as<f64>(r) / (1.0 / keel::tan(theta) + 1.0 / keel::sin(theta));
 
     ArenaTemp scratch = get_scratch(alloc);
@@ -841,7 +839,7 @@ Result<StrelMask> strel_line(f64 length, f64 theta_deg, Allocator* alloc) {
     if (length < 1.0) {
         length = 1.0;
     }
-    const f64 th = theta_deg * kPi / 180.0;
+    const f64 th = theta_deg * keel::kPi / 180.0;
     const f64 cx = (length - 1.0) * 0.5 * keel::cos(th);
     const f64 cy = (length - 1.0) * 0.5 * keel::sin(th);
     const i32 w = max(1, as<i32>(keel::ceil(2.0 * keel::abs(cx) + 1.0)));
