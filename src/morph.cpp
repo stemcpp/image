@@ -8,6 +8,7 @@
 #include "keel/algo.h"
 #include "keel/arena.h"
 #include "keel/array.h"
+#include "keel/hash.h"
 #include "keel/hash_set.h"
 #include "keel/math.h"
 #include "keel/memory.h"
@@ -23,16 +24,14 @@ struct GridPt {
     i32 r = 0;
     i32 c = 0;
     bool operator==(const GridPt& o) const noexcept { return r == o.r && c == o.c; }
-};
-
-struct GridPtHash {
-    u64 operator()(const GridPt& p) const noexcept {
-        const u64 k = (as<u64>(as<u32>(p.r)) << 32) | as<u64>(as<u32>(p.c));
-        return Hash<u64>{}(k);
+    template <typename H>
+    friend constexpr void keel_hash(H& h, const GridPt& p) noexcept
+    {
+        h.add(p.r, p.c);
     }
 };
 
-using GridPtSet = HashSet<GridPt, GridPtHash>;
+using GridPtSet = HashSet<GridPt>;
 
 void minksum_periodic(GridPtSet& pts, i32 vr, i32 vc, i32 rp, Allocator* alloc) {
     GridPtSet out(alloc);
