@@ -110,6 +110,11 @@ set(STEM_IMAGE_SOURCES
     src/region.cpp
     src/features.cpp
     src/segment.cpp
+    src/image_batch.cpp
+    src/image_batch2.cpp
+    src/image_batch3.cpp
+    src/image_batch4.cpp
+    src/image_batch5.cpp
 )
 if(STEM_IMAGE_WITH_HIGHWAY)
     list(APPEND STEM_IMAGE_SOURCES src/image_highway.cpp)

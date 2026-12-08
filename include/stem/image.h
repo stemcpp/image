@@ -8,6 +8,7 @@
 #include "keel/memory.h"
 #include "keel/ref.h"
 #include "keel/result.h"
+#include "keel/string.h"
 
 namespace stem::image {
 
@@ -34,6 +35,8 @@ using keel::MutByteRef;
 using keel::MutMatRef;
 using keel::MutVolRef;
 using keel::Result;
+using keel::String;
+using keel::StringRef;
 using keel::u8;
 using keel::u16;
 using keel::u32;
@@ -1705,5 +1708,446 @@ inline void col2im_distinct(const T* bd, T* ad, usize mm, usize nn, usize m, usi
         }
     }
 }
+
+// ============================================================================
+// Batch image arithmetic, Bayer CFA rearrange, unit-range scaling & guards
+// ============================================================================
+
+void raw_to_planar(ArrayRef<u8> cfa, usize m, usize n, MutArrayRef<u8> out) noexcept;
+void raw_to_planar(ArrayRef<u16> cfa, usize m, usize n, MutArrayRef<u16> out) noexcept;
+void raw_to_planar(ArrayRef<u32> cfa, usize m, usize n, MutArrayRef<u32> out) noexcept;
+void raw_to_planar(ArrayRef<u64> cfa, usize m, usize n, MutArrayRef<u64> out) noexcept;
+
+void planar_to_raw(ArrayRef<u8> planar, usize mp, usize np, MutArrayRef<u8> out) noexcept;
+void planar_to_raw(ArrayRef<u16> planar, usize mp, usize np, MutArrayRef<u16> out) noexcept;
+void planar_to_raw(ArrayRef<u32> planar, usize mp, usize np, MutArrayRef<u32> out) noexcept;
+void planar_to_raw(ArrayRef<u64> planar, usize mp, usize np, MutArrayRef<u64> out) noexcept;
+
+enum class ArithOp : u8 {
+    Add = 0,
+    Subtract,
+    Multiply,
+    Divide,
+    AbsDiff,
+};
+
+void imarith_binary(ArithOp op, ArrayRef<f64> x, ArrayRef<f64> y, MutArrayRef<f64> out) noexcept;
+void imarith_complement(ArrayRef<f64> x, f64 cmax, MutArrayRef<f64> out) noexcept;
+void saturate_logical_u8(ArrayRef<f64> in, MutArrayRef<u8> out) noexcept;
+void lincomb_accumulate(ArrayRef<f64> img, f64 coef, MutArrayRef<f64> acc) noexcept;
+void add_scalar(MutArrayRef<f64> arr, f64 bias) noexcept;
+
+void imapplymatrix_real(MatRef<f64> m, ArrayRef<f64> x_planar, usize plane,
+                        MutArrayRef<f64> out_planar) noexcept;
+void imapplymatrix_complex(MatRef<c64> m, ArrayRef<c64> x_planar, usize plane,
+                           MutArrayRef<c64> out_planar) noexcept;
+
+void to_unit_f32(ArrayRef<f64> in, f64 scale, f64 offset, bool clamp_01,
+                 MutArrayRef<f32> out) noexcept;
+void clamp01(ArrayRef<f32> in, MutArrayRef<f32> out) noexcept;
+void clamp01_to_f64(ArrayRef<f32> in, MutArrayRef<f64> out) noexcept;
+void scale_clamp_f64(ArrayRef<f64> in, f64 scale, f64 bias, f64 lo, f64 hi,
+                     MutArrayRef<f64> out) noexcept;
+void scale_clamp_f32_to_f64(ArrayRef<f32> in, f64 scale, f64 bias, f64 lo, f64 hi,
+                            MutArrayRef<f64> out) noexcept;
+
+[[nodiscard]] bool validate_positive_integers(ArrayRef<f64> v) noexcept;
+[[nodiscard]] i32 validate_scale_weights(ArrayRef<f64> sw, i32 num_scales) noexcept;
+[[nodiscard]] bool multissim_dims_ok(usize h, usize w, usize d, i32 num_scales,
+                                     bool is_3d) noexcept;
+[[nodiscard]] i32 validate_ftrans2_inputs(ArrayRef<f64> b, ArrayRef<f64> t) noexcept;
+
+[[nodiscard]] usize count_nonzero_u8(ArrayRef<u8> mask) noexcept;
+void transpose_row_to_col_u8(ArrayRef<u8> src_rowmajor, usize H, usize W,
+                             MutArrayRef<u8> dst_colmajor) noexcept;
+void cc_append_linear_indices_1based(ArrayRef<f64> idx1, i32 H,
+                                     Array<i32>& pixel_rows,
+                                     Array<i32>& pixel_cols,
+                                     Array<usize>& comp_offsets);
+[[nodiscard]] usize filter_component_mask(ArrayRef<f64> vals, f64 p_min, f64 p_max,
+                                          usize keep_n, bool keep_largest,
+                                          MutArrayRef<u8> keep_out,
+                                          Allocator* alloc = nullptr);
+void paint_kept_components(ArrayRef<i32> pixel_rows, ArrayRef<i32> pixel_cols,
+                           ArrayRef<usize> comp_offsets, ArrayRef<u8> keep,
+                           i32 H, MutArrayRef<u8> bw_out) noexcept;
+void gradient3_mag_az_elev(ArrayRef<f64> gx, ArrayRef<f64> gy, ArrayRef<f64> gz,
+                           MutArrayRef<f64> mag, MutArrayRef<f64> az_deg,
+                           MutArrayRef<f64> elev_deg) noexcept;
+void gradient2_mag_dir(ArrayRef<f64> gx, ArrayRef<f64> gy,
+                       MutArrayRef<f64> mag, MutArrayRef<f64> dir_deg) noexcept;
+void unpack_boundary_points_1based(ArrayRef<BoundaryPoint> pts, bool col_first,
+                                   MutArrayRef<f64> out_k_by_2) noexcept;
+void pack_boundary_points_1based(ArrayRef<f64> peaks_p_by_2, usize n_peaks,
+                                 MutArrayRef<BoundaryPoint> out) noexcept;
+[[nodiscard]] bool build_or_validate_hough_theta(ArrayRef<f64> theta_in,
+                                                 Array<f64>& theta_out);
+void unpack_circles_1based(ArrayRef<CircleDetection> circles,
+                           MutArrayRef<f64> centers_k_by_2,
+                           MutArrayRef<f64> radii,
+                           MutArrayRef<f64> metric) noexcept;
+
+void crop_4d(ArrayRef<u8> src, usize H, usize W, usize D, usize T_dim,
+             usize y0, usize x0, usize z0, usize outH, usize outW, usize outD,
+             MutArrayRef<u8> dst) noexcept;
+void crop_4d(ArrayRef<u16> src, usize H, usize W, usize D, usize T_dim,
+             usize y0, usize x0, usize z0, usize outH, usize outW, usize outD,
+             MutArrayRef<u16> dst) noexcept;
+void crop_4d(ArrayRef<u32> src, usize H, usize W, usize D, usize T_dim,
+             usize y0, usize x0, usize z0, usize outH, usize outW, usize outD,
+             MutArrayRef<u32> dst) noexcept;
+void crop_4d(ArrayRef<u64> src, usize H, usize W, usize D, usize T_dim,
+             usize y0, usize x0, usize z0, usize outH, usize outW, usize outD,
+             MutArrayRef<u64> dst) noexcept;
+void crop_4d(ArrayRef<c64> src, usize H, usize W, usize D, usize T_dim,
+             usize y0, usize x0, usize z0, usize outH, usize outW, usize outD,
+             MutArrayRef<c64> dst) noexcept;
+
+void axes2pix_real(f64 n, f64 e0, f64 e1, ArrayRef<f64> coords,
+                   MutArrayRef<f64> out) noexcept;
+void axes2pix_complex(f64 n, c64 e0, c64 e1, ArrayRef<c64> coords,
+                      MutArrayRef<c64> out) noexcept;
+[[nodiscard]] bool all_non_nan(ArrayRef<f64> data) noexcept;
+void round_to_i32(ArrayRef<f64> src, MutArrayRef<i32> dst) noexcept;
+[[nodiscard]] usize label2idx_csr(ArrayRef<f64> L, Array<f64>& indices_1based,
+                                  Array<usize>& offsets,
+                                  Allocator* alloc = nullptr);
+[[nodiscard]] i32 parse_seed_indices_1based(ArrayRef<f64> seeds, usize max_n,
+                                            Array<usize>& out);
+void imoverlay_u8(ArrayRef<f64> img, usize H, usize W, bool is_rgb,
+                  f64 scale, f64 offset, ArrayRef<u8> bw, ArrayRef<f64> color3,
+                  MutArrayRef<u8> out_rgb) noexcept;
+void gather_rows_2col(ArrayRef<f64> mat_n_by_2, usize n_rows,
+                      ArrayRef<i32> keep_indices,
+                      MutArrayRef<f64> out_m_by_2) noexcept;
+
+void u8_to_unit_f32(ArrayRef<u8> src, MutArrayRef<f32> dst) noexcept;
+void u16_to_unit_f32(ArrayRef<u16> src, MutArrayRef<f32> dst) noexcept;
+void i16_to_unit_f32(ArrayRef<i16> src, MutArrayRef<f32> dst) noexcept;
+void unit_f64_to_u8(ArrayRef<f64> src, MutArrayRef<u8> dst) noexcept;
+void unit_f64_to_u16(ArrayRef<f64> src, MutArrayRef<u16> dst) noexcept;
+void unit_f64_to_i16(ArrayRef<f64> src, MutArrayRef<i16> dst) noexcept;
+
+void u8_to_u16_bitrep(ArrayRef<u8> src, MutArrayRef<u16> dst) noexcept;
+void u8_to_i16_bitrep(ArrayRef<u8> src, MutArrayRef<i16> dst) noexcept;
+void u16_to_u8_div257(ArrayRef<u16> src, MutArrayRef<u8> dst) noexcept;
+void u16_to_i16_bias(ArrayRef<u16> src, MutArrayRef<i16> dst) noexcept;
+void i16_to_u16_bias(ArrayRef<i16> src, MutArrayRef<u16> dst) noexcept;
+void i16_to_u8_div257(ArrayRef<i16> src, MutArrayRef<u8> dst) noexcept;
+
+void mat2gray_f64(ArrayRef<f64> src, f64 lo, f64 hi, MutArrayRef<f64> dst) noexcept;
+[[nodiscard]] bool is_unit_range_nonempty_f64(ArrayRef<f64> v) noexcept;
+[[nodiscard]] bool is_positive_integers_nonempty_f64(ArrayRef<f64> v) noexcept;
+[[nodiscard]] bool all_zero_or_one_f64(ArrayRef<f64> v) noexcept;
+void nonzero_nonnan_to_u8(ArrayRef<f64> src, MutArrayRef<u8> dst) noexcept;
+
+void fill_gray_colormap(MutArrayRef<f64> map_n_by_3, usize n) noexcept;
+[[nodiscard]] bool gray2ind_quantize_u8(ArrayRef<f64> src, bool check_unit,
+                                        f64 low, f64 scale, i32 n,
+                                        MutArrayRef<u8> dst) noexcept;
+[[nodiscard]] bool gray2ind_quantize_u16(ArrayRef<f64> src, bool check_unit,
+                                         f64 low, f64 scale, i32 n,
+                                         MutArrayRef<u16> dst) noexcept;
+void colormap_to_gray(ArrayRef<f64> map_m_by_3, usize m, MutArrayRef<f64> gray_m) noexcept;
+void ind2gray_float(ArrayRef<f64> idx1, ArrayRef<f64> gray_m, MutArrayRef<f64> dst) noexcept;
+void ind2gray_u8(ArrayRef<u8> idx0, ArrayRef<f64> gray_m, MutArrayRef<u8> dst) noexcept;
+void ind2gray_u16(ArrayRef<u16> idx0, ArrayRef<f64> gray_m, MutArrayRef<u16> dst) noexcept;
+void ind2rgb_planar(ArrayRef<f64> idx, bool is_float_1based,
+                    ArrayRef<f64> map_m_by_3, usize m,
+                    MutArrayRef<f64> out_planar_3n) noexcept;
+void intlut_apply(ArrayRef<f64> a_vals, i64 shift, ArrayRef<f64> lut_vals,
+                  MutArrayRef<f64> out_vals) noexcept;
+
+void imhist_unit(ArrayRef<f64> unit, i32 n, f64 lo, f64 hi,
+                 MutArrayRef<f64> counts_out, MutArrayRef<f64> bins_out) noexcept;
+void threshold_ge_u8(ArrayRef<f64> src, f64 thresh, MutArrayRef<u8> dst) noexcept;
+void clamp_round_to_char(ArrayRef<f64> src, f64 lo, f64 hi, MutArrayRef<char> dst) noexcept;
+void binarize_scalar_gt(ArrayRef<f64> u, f64 thresh, MutArrayRef<u8> out) noexcept;
+void binarize_array_gt(ArrayRef<f64> u, ArrayRef<f64> thresh, MutArrayRef<u8> out) noexcept;
+void imquantize_levels(ArrayRef<f64> u, ArrayRef<f64> sorted_levels, MutArrayRef<f64> out) noexcept;
+void grayslice_uniform_thresholds(i32 n, bool is_float, f64 scale, f64 bias,
+                                  Array<f64>& thresh_out);
+void clamp_thresholds_to_image_minmax(ArrayRef<f64> img, MutArrayRef<f64> sorted_thresh) noexcept;
+void grayslice_quantize_u8(ArrayRef<f64> img, ArrayRef<f64> sorted_thresh,
+                           MutArrayRef<u8> out) noexcept;
+void grayslice_quantize_f64(ArrayRef<f64> img, ArrayRef<f64> sorted_thresh,
+                            MutArrayRef<f64> out) noexcept;
+
+[[nodiscard]] bool is_nearly_real_c64(ArrayRef<c64> data, f64 rel_tol = 1e-12) noexcept;
+[[nodiscard]] bool bestblk_compute(ArrayRef<f64> ims, i64 k_max, MutArrayRef<f64> out) noexcept;
+[[nodiscard]] usize ceil_pow2(usize n) noexcept;
+void mul_c64(ArrayRef<c64> a, ArrayRef<c64> b, MutArrayRef<c64> out) noexcept;
+void deconvwnr_pages(VolRef<f64> img, MatRef<f64> psf, ArrayRef<f64> su,
+                     ArrayRef<f64> sx, MutVolRef<f64> out,
+                     Allocator* alloc = nullptr);
+[[nodiscard]] bool all_zero_f64(ArrayRef<f64> data) noexcept;
+
+void interleaved_to_planar_bytes(ArrayRef<u8> src, usize H, usize W, usize C,
+                                 usize elem_bytes, MutArrayRef<u8> dst) noexcept;
+void planar_to_interleaved_bytes(ArrayRef<u8> src, usize H, usize W, usize C,
+                                 usize elem_bytes, MutArrayRef<u8> dst) noexcept;
+void ga_interleaved_to_rgba_planar_u8(ArrayRef<u8> src, usize H, usize W,
+                                      MutArrayRef<u8> dst) noexcept;
+void ga_interleaved_to_rgba_planar_u16(ArrayRef<u16> src, usize H, usize W,
+                                       MutArrayRef<u16> dst) noexcept;
+void palette_interleaved_to_colmajor(ArrayRef<u16> pal_rgb, usize K, f64 scale,
+                                     MutArrayRef<f64> out_k_by_3) noexcept;
+void planar_f64_to_interleaved_u8_clamp(ArrayRef<f64> src_planar, usize H, usize W, usize C,
+                                        MutArrayRef<u8> dst_interleaved) noexcept;
+
+// ============================================================================
+// Batch 4 helpers (DICOM byte/pixel layout, regionprops/cc, morphology)
+// ============================================================================
+
+void dicom_decode_u16(ByteRef bytes, bool big_endian, MutArrayRef<u16> dst) noexcept;
+void dicom_decode_i16(ByteRef bytes, bool big_endian, MutArrayRef<i16> dst) noexcept;
+void dicom_decode_u32(ByteRef bytes, bool big_endian, MutArrayRef<u32> dst) noexcept;
+void dicom_decode_i32(ByteRef bytes, bool big_endian, MutArrayRef<i32> dst) noexcept;
+void dicom_decode_u64(ByteRef bytes, bool big_endian, MutArrayRef<u64> dst) noexcept;
+void dicom_decode_i64(ByteRef bytes, bool big_endian, MutArrayRef<i64> dst) noexcept;
+void dicom_decode_f32(ByteRef bytes, bool big_endian, MutArrayRef<f32> dst) noexcept;
+void dicom_decode_f64(ByteRef bytes, bool big_endian, MutArrayRef<f64> dst) noexcept;
+
+[[nodiscard]] String dicom_format_private_tag(u16 group, u16 element, Allocator* alloc = nullptr);
+[[nodiscard]] bool dicom_parse_private_tag(StringRef name, u16& group, u16& element) noexcept;
+[[nodiscard]] u16 dicom_palette_bits_per_entry(ByteRef desc_bytes, bool big_endian) noexcept;
+void dicom_decode_palette_lut(ByteRef r_bytes, bool r_be, ByteRef g_bytes, bool g_be,
+                              ByteRef b_bytes, bool b_be, usize n, f64 scale,
+                              MutArrayRef<f64> out_n_by_3) noexcept;
+
+void dicom_interleaved_rm_to_planar_cm(ByteRef src, usize rows, usize cols, usize spp,
+                                       usize frames, MutArrayRef<u8> dst) noexcept;
+void dicom_interleaved_rm_to_planar_cm(ByteRef src, usize rows, usize cols, usize spp,
+                                       usize frames, MutArrayRef<i8> dst) noexcept;
+void dicom_interleaved_rm_to_planar_cm(ByteRef src, usize rows, usize cols, usize spp,
+                                       usize frames, MutArrayRef<u16> dst) noexcept;
+void dicom_interleaved_rm_to_planar_cm(ByteRef src, usize rows, usize cols, usize spp,
+                                       usize frames, MutArrayRef<i16> dst) noexcept;
+void dicom_interleaved_rm_to_planar_cm(ByteRef src, usize rows, usize cols, usize spp,
+                                       usize frames, MutArrayRef<u32> dst) noexcept;
+void dicom_interleaved_rm_to_planar_cm(ByteRef src, usize rows, usize cols, usize spp,
+                                       usize frames, MutArrayRef<i32> dst) noexcept;
+
+void dicom_planar_cm_logical_to_interleaved_rm(ArrayRef<u8> src_logical, usize rows, usize cols,
+                                               usize spp, usize frames,
+                                               MutArrayRef<u8> dst_bytes) noexcept;
+void dicom_planar_cm_to_interleaved_rm(ArrayRef<u8> src, usize rows, usize cols, usize spp,
+                                       usize frames, MutArrayRef<u8> dst_bytes) noexcept;
+void dicom_planar_cm_to_interleaved_rm(ArrayRef<i8> src, usize rows, usize cols, usize spp,
+                                       usize frames, MutArrayRef<u8> dst_bytes) noexcept;
+void dicom_planar_cm_to_interleaved_rm(ArrayRef<u16> src, usize rows, usize cols, usize spp,
+                                       usize frames, MutArrayRef<u8> dst_bytes) noexcept;
+void dicom_planar_cm_to_interleaved_rm(ArrayRef<i16> src, usize rows, usize cols, usize spp,
+                                       usize frames, MutArrayRef<u8> dst_bytes) noexcept;
+void dicom_planar_cm_to_interleaved_rm(ArrayRef<u32> src, usize rows, usize cols, usize spp,
+                                       usize frames, MutArrayRef<u8> dst_bytes) noexcept;
+void dicom_planar_cm_to_interleaved_rm(ArrayRef<i32> src, usize rows, usize cols, usize spp,
+                                       usize frames, MutArrayRef<u8> dst_bytes) noexcept;
+void dicom_planar_cm_unit_f64_to_interleaved_rm_u16(ArrayRef<f64> src_unit, usize rows, usize cols,
+                                                    usize spp, usize frames,
+                                                    MutArrayRef<u8> dst_bytes) noexcept;
+
+[[nodiscard]] bool has_label_gt_one(ArrayRef<f64> vals) noexcept;
+[[nodiscard]] i32 extract_rounded_labels(ArrayRef<f64> src, MutArrayRef<i32> dst) noexcept;
+void bw_runs_count_per_label(ArrayRef<BwColumnRun> runs, MutArrayRef<usize> counts) noexcept;
+void bw_runs_scatter_linear_1based(ArrayRef<BwColumnRun> runs, usize H,
+                                   MutArrayRef<f64*> cursors) noexcept;
+void scatter_cc_label_1based(ArrayRef<f64> idx1, usize label, MutArrayRef<u8> out) noexcept;
+void scatter_cc_label_1based(ArrayRef<f64> idx1, usize label, MutArrayRef<u16> out) noexcept;
+void scatter_cc_label_1based(ArrayRef<f64> idx1, usize label, MutArrayRef<u32> out) noexcept;
+void scatter_cc_label_1based(ArrayRef<f64> idx1, usize label, MutArrayRef<f64> out) noexcept;
+[[nodiscard]] i32 parse_cc2bw_keep_mask(ArrayRef<f64> vals, bool is_logical, usize K,
+                                          MutArrayRef<u8> keep_out) noexcept;
+[[nodiscard]] bool is_known_regionprop_name(StringRef name) noexcept;
+
+struct RegionIntensityStats {
+    f64 sum_i = 0.0;
+    f64 sum_ix = 0.0;
+    f64 sum_iy = 0.0;
+    f64 max_i = 0.0;
+    f64 min_i = 0.0;
+};
+
+void regionprops_accumulate_from_runs(ArrayRef<BwColumnRun> runs, usize H,
+                                      MutArrayRef<f64*> pix_idx_cur,
+                                      MutArrayRef<f64*> pix_col_cur,
+                                      MutArrayRef<f64*> pix_row_cur,
+                                      ArrayRef<f64> intensity, bool want_wcent,
+                                      MutArrayRef<RegionIntensityStats> stats_out,
+                                      MutArrayRef<f64*> pix_val_cur) noexcept;
+void regionprops_accumulate_from_labels(ArrayRef<i32> labels, usize H, usize W, usize K,
+                                        MutArrayRef<f64*> pix_idx_cur,
+                                        MutArrayRef<f64*> pix_col_cur,
+                                        MutArrayRef<f64*> pix_row_cur,
+                                        ArrayRef<f64> intensity, bool want_wcent,
+                                        MutArrayRef<RegionIntensityStats> stats_out,
+                                        MutArrayRef<f64*> pix_val_cur) noexcept;
+
+void roicolor_range(ArrayRef<f64> a, f64 lo, f64 hi, MutArrayRef<u8> out) noexcept;
+void roicolor_values(ArrayRef<f64> a, ArrayRef<f64> vals, MutArrayRef<u8> out) noexcept;
+void coords_1based_to_0based_i32(ArrayRef<f64> src_1based, MutArrayRef<i32> dst_0based) noexcept;
+void nonzero_indices_1based(ArrayRef<u8> mask, Array<f64>& out_idx1);
+
+void mask_zero_where_false(MutArrayRef<f64> data, ArrayRef<u8> mask) noexcept;
+void logical_not_u8(ArrayRef<u8> src, MutArrayRef<u8> dst) noexcept;
+void logical_and_u8(ArrayRef<u8> a, ArrayRef<u8> b, MutArrayRef<u8> dst) noexcept;
+void logical_and_not_u8(ArrayRef<u8> a, ArrayRef<u8> b, MutArrayRef<u8> dst) noexcept;
+void mmgradm_diff_f64(ArrayRef<f64> dil, ArrayRef<f64> ero, MutArrayRef<f64> dst) noexcept;
+[[nodiscard]] i32 validate_applylut_length(usize lut_len, usize& n_out) noexcept;
+void makelut_fill_neighborhood(usize k, i32 nq, MutArrayRef<u8> nhood_out) noexcept;
+
+// ============================================================================
+// Batch 5 helpers (color/lab/colormap/imfuse/tonemap/labeloverlay, complex/imnoise/filter)
+// ============================================================================
+
+void transpose_nx3_cm_to_rm_f64(ArrayRef<f64> src_cm, usize n_rows, MutArrayRef<f64> dst_rm) noexcept;
+void lab_u8_to_f64_planar(ArrayRef<u8> src_3n, usize npix, MutArrayRef<f64> dst_3n) noexcept;
+void lab_u16_to_f64_planar(ArrayRef<u16> src_3n, usize npix, MutArrayRef<f64> dst_3n) noexcept;
+void lab_f64_to_u8_planar(ArrayRef<f64> src_3n, usize npix, MutArrayRef<u8> dst_3n) noexcept;
+void lab_u16_to_u8(ArrayRef<u16> src, MutArrayRef<u8> dst) noexcept;
+void lab_f64_to_u16_planar(ArrayRef<f64> src_3n, usize npix, MutArrayRef<u16> dst_3n) noexcept;
+void lab_u8_to_u16(ArrayRef<u8> src, MutArrayRef<u16> dst) noexcept;
+void colorgradient_interp(ArrayRef<f64> colors_k_by_3, usize K, ArrayRef<f64> weights,
+                          i32 n, MutArrayRef<f64> out_n_by_3, Allocator* alloc = nullptr);
+void xyz_u16_to_f64(ArrayRef<u16> src, MutArrayRef<f64> dst) noexcept;
+void xyz_f64_to_u16(ArrayRef<f64> src, MutArrayRef<u16> dst) noexcept;
+[[nodiscard]] i32 contrast_gray_colormap(ArrayRef<f64> x, i32 m, Array<f64>& out_n_by_3,
+                                         usize& out_rows, Allocator* alloc = nullptr);
+void brighten_pow(ArrayRef<f64> map, f64 gamma, MutArrayRef<f64> out) noexcept;
+void delta_e_cie76_planar(ArrayRef<f64> lab1_3n, ArrayRef<f64> lab2_3n, usize plane,
+                          MutArrayRef<f64> out_n) noexcept;
+void cmap2gray_nx3(ArrayRef<f64> cmap_n_by_3, usize N, MutArrayRef<f64> out_n_by_3) noexcept;
+[[nodiscard]] i32 label2rgb_planar_u8(ArrayRef<f64> L, usize plane, ArrayRef<f64> cmap_n_by_3,
+                                      usize N, ArrayRef<f64> bg3, MutArrayRef<u8> out_3n) noexcept;
+
+void cmunique_prep_indices_0based(ArrayRef<f64> x_vals, bool is_zero_based_int,
+                                  MutArrayRef<usize> idx_0based) noexcept;
+[[nodiscard]] usize max_plus_one_usize(ArrayRef<usize> idx_0based) noexcept;
+void replicate_gray_to_3planes(ArrayRef<f64> gray_n, MutArrayRef<f64> out_3n) noexcept;
+
+void pad_zeros_3d(ArrayRef<u8> src, usize H, usize W, usize C, usize outH, usize outW,
+                  MutArrayRef<u8> dst) noexcept;
+void pad_zeros_3d(ArrayRef<u16> src, usize H, usize W, usize C, usize outH, usize outW,
+                  MutArrayRef<u16> dst) noexcept;
+void pad_zeros_3d(ArrayRef<u32> src, usize H, usize W, usize C, usize outH, usize outW,
+                  MutArrayRef<u32> dst) noexcept;
+void pad_zeros_3d(ArrayRef<u64> src, usize H, usize W, usize C, usize outH, usize outW,
+                  MutArrayRef<u64> dst) noexcept;
+void pad_zeros_3d(ArrayRef<c64> src, usize H, usize W, usize C, usize outH, usize outW,
+                  MutArrayRef<c64> dst) noexcept;
+
+void scale_f64_to_unit_f32(ArrayRef<f64> src, MutArrayRef<f32> dst) noexcept;
+void scale_two_f64_to_unit_f32(ArrayRef<f64> a, ArrayRef<f64> b, MutArrayRef<f32> out_a,
+                               MutArrayRef<f32> out_b) noexcept;
+void replicate_plane_3x_u8(ArrayRef<u8> gray_hw, MutArrayRef<u8> rgb_3hw) noexcept;
+[[nodiscard]] bool parse_imfuse_channels(ArrayRef<f64> ch_in, MutArrayRef<i32> ch_out3) noexcept;
+void imfuse_falsecolor_u8(ArrayRef<u8> a_hw, ArrayRef<u8> b_hw, ArrayRef<i32> ch3,
+                          MutArrayRef<u8> out_3hw) noexcept;
+void imfuse_blend_u8(ArrayRef<u8> a, ArrayRef<u8> b, MutArrayRef<u8> out) noexcept;
+void abs_diff_f64_to_f32(ArrayRef<f64> a, ArrayRef<f64> b, MutArrayRef<f32> out) noexcept;
+void fill_checkerboard_16x16_u8(MutArrayRef<u8> out_256) noexcept;
+void imfuse_select_mask_u8(ArrayRef<u8> a, ArrayRef<u8> b, ArrayRef<u8> mask_hw, usize plane,
+                           usize C, MutArrayRef<u8> out) noexcept;
+void imfuse_montage_u8(ArrayRef<u8> a, usize Wa, ArrayRef<u8> b, usize Wb, usize H, usize C,
+                       MutArrayRef<u8> out) noexcept;
+
+[[nodiscard]] i32 tonemap_log_normalize(ArrayRef<f64> hdr, MutArrayRef<f64> out) noexcept;
+void scale_inplace_f64(MutArrayRef<f64> arr, f64 factor) noexcept;
+void tonemap_recombine_lab(ArrayRef<f64> l_adj_01, f64 saturation, usize plane,
+                           MutArrayRef<f64> lab_3n) noexcept;
+void permute_cmap_by_uniforms(ArrayRef<f64> cmap_n_by_3, usize N, ArrayRef<f64> uniforms_n,
+                              MutArrayRef<f64> out_n_by_3, Allocator* alloc = nullptr);
+[[nodiscard]] bool extract_nonneg_int_labels(ArrayRef<f64> src, MutArrayRef<i32> dst,
+                                             i32& max_label_out) noexcept;
+[[nodiscard]] i32 parse_labeloverlay_included(ArrayRef<f64> inc_in, bool is_empty, i32 max_label,
+                                              Array<i32>& included_out);
+void labeloverlay_blend_u8(ArrayRef<f64> a_unit, usize plane, bool a_is_rgb,
+                           ArrayRef<i32> labels, ArrayRef<f64> cmap_n_by_3, usize n_cmap,
+                           ArrayRef<i32> included, f64 alpha_val, MutArrayRef<u8> out_rgb_3n,
+                           Allocator* alloc = nullptr);
+
+void complex_extract_real(ArrayRef<c64> src, MutArrayRef<f64> dst) noexcept;
+void complex_extract_imag(ArrayRef<c64> src, MutArrayRef<f64> dst) noexcept;
+void complex_combine_conv(ArrayRef<f64> rr, ArrayRef<f64> ri, ArrayRef<f64> ir, ArrayRef<f64> ii,
+                          MutArrayRef<c64> out) noexcept;
+void complex_replace_real(ArrayRef<f64> new_re, ArrayRef<c64> orig, MutArrayRef<c64> out) noexcept;
+void imnoise_gaussian_unit(ArrayRef<f64> unit_in, f64 mean, ArrayRef<f64> normal_noise,
+                           MutArrayRef<f64> unit_out) noexcept;
+void imnoise_salt_pepper_unit(ArrayRef<f64> unit_in, f64 density, ArrayRef<f64> uniforms,
+                              MutArrayRef<f64> unit_out) noexcept;
+void imnoise_salt_pepper_c64(ArrayRef<c64> in, f64 density, ArrayRef<f64> uniforms,
+                             MutArrayRef<c64> out) noexcept;
+void imnoise_speckle_unit(ArrayRef<f64> unit_in, ArrayRef<f64> normal_noise,
+                          MutArrayRef<f64> unit_out) noexcept;
+void imnoise_localvar_unit(ArrayRef<f64> unit_in, ArrayRef<f64> local_var,
+                           ArrayRef<f64> std_normal, MutArrayRef<f64> unit_out) noexcept;
+void gaussian_filter_pages(VolRef<f64> src, f64 sigma, i32 ksize, bool zero_pad,
+                           MutVolRef<f64> dst, Allocator* alloc = nullptr);
+void select_by_mask_c64(ArrayRef<c64> base, ArrayRef<c64> masked, ArrayRef<u8> mask,
+                        MutArrayRef<c64> out) noexcept;
+void select_by_mask_f64(ArrayRef<f64> base, ArrayRef<f64> masked, ArrayRef<u8> mask,
+                        MutArrayRef<f64> out) noexcept;
+[[nodiscard]] bool all_positive_finite_f64(ArrayRef<f64> vals) noexcept;
+
+// ============================================================================
+// Batch 5 Helpers (3D rotation, chamfer/indexed distance transform, seg/filter)
+// ============================================================================
+struct ImageDims3D {
+    usize height = 0;
+    usize width = 0;
+    usize depth = 0;
+};
+
+enum class ChamferMetric : u8 {
+    Cityblock = 0,
+    Chessboard,
+    QuasiEuclidean,
+};
+
+enum class DistanceMetric : u8 {
+    Euclidean = 0,
+    Cityblock,
+    Chessboard,
+    QuasiEuclidean,
+};
+
+[[nodiscard]] ImageDims3D imrotate3_output_dims(usize in_h, usize in_w, usize in_d, f64 angle_deg,
+                                              f64 ux, f64 uy, f64 uz, bool crop) noexcept;
+
+[[nodiscard]] Error imrotate3_resample(VolRef<f64> in, f64 angle_deg, f64 ux, f64 uy, f64 uz,
+                                       RotateInterp interp, f64 fill_value,
+                                       MutVolRef<f64> out) noexcept;
+
+[[nodiscard]] Error bwdist_chamfer_2d(MatRef<u8> bw, ChamferMetric metric,
+                                      MutMatRef<f64> out_dist) noexcept;
+
+[[nodiscard]] Error bwdist_idx_2d(MatRef<u8> bw, DistanceMetric metric, MutMatRef<u32> out_idx,
+                                  Allocator* alloc = nullptr);
+
+[[nodiscard]] f64 masked_mean_f64(ArrayRef<f64> vals, ArrayRef<u8> mask) noexcept;
+
+[[nodiscard]] Error indexed_mean_3d_1based(VolRef<f64> src, ArrayRef<i32> labels_1based,
+                                           usize num_labels, MutMatRef<f64> out_means,
+                                           Allocator* alloc = nullptr);
+
+[[nodiscard]] Error coords_2d_to_linear_1based(ArrayRef<i32> rows_1based,
+                                               ArrayRef<i32> cols_1based, usize height,
+                                               MutArrayRef<i32> out_linear_1based) noexcept;
+
+[[nodiscard]] bool coords_2d_to_linear_1based_checked(ArrayRef<f64> cols_1based,
+                                                      ArrayRef<f64> rows_1based,
+                                                      usize height, usize width,
+                                                      MutArrayRef<f64> out_linear_1based) noexcept;
+
+[[nodiscard]] bool coords_3d_mean_1based_checked(VolRef<f64> src, ArrayRef<f64> cols_1based,
+                                                 ArrayRef<f64> rows_1based,
+                                                 ArrayRef<f64> pages_1based_opt,
+                                                 f64& out_mean) noexcept;
+
+[[nodiscard]] Error pad_2d_offset_f64(MatRef<f64> src, usize row_off, usize col_off, f64 fill_value,
+                                      MutMatRef<f64> dst) noexcept;
+
+[[nodiscard]] Error extract_2d_window_f64(MatRef<f64> src, usize top_row, usize left_col,
+                                          MutMatRef<f64> dst) noexcept;
 
 } // namespace stem::image

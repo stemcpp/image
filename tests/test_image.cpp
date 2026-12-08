@@ -2069,6 +2069,117 @@ void dump_reference_outputs() {
     }
 }
 
+void test_batch_helpers() {
+    // raw_to_planar + planar_to_raw round-trip
+    const u16 cfa[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    u16 planar[16]{};
+    u16 back[16]{};
+    im::raw_to_planar(keel::ArrayRef<u16>(cfa, 16), 4, 4, keel::MutArrayRef<u16>(planar, 16));
+    im::planar_to_raw(keel::ArrayRef<u16>(planar, 16), 2, 2, keel::MutArrayRef<u16>(back, 16));
+    for (usize i = 0; i < 16; ++i) CHECK(cfa[i] == back[i]);
+
+    const f64 a[2] = {1.0, 0.0};
+    const f64 b[1] = {0.0};
+    f64 div_out[2]{};
+    im::imarith_binary(im::ArithOp::Divide, keel::ArrayRef<f64>(a, 2), keel::ArrayRef<f64>(b, 1),
+                       keel::MutArrayRef<f64>(div_out, 2));
+    CHECK(keel::is_inf(div_out[0]) && div_out[0] > 0.0);
+    CHECK(keel::is_nan(div_out[1]));
+
+    const f64 bt[3] = {1.0, 2.0, 1.0};
+    CHECK(im::validate_ftrans2_inputs(keel::ArrayRef<f64>(bt, 3), {}) == 0);
+    CHECK(im::validate_positive_integers(keel::ArrayRef<f64>(bt, 3)));
+    CHECK(im::multissim_dims_ok(16, 16, 1, 5, false));
+
+    const u8 rm[6] = {1, 2, 3, 4, 5, 6};
+    u8 cm[6]{};
+    im::transpose_row_to_col_u8(keel::ArrayRef<u8>(rm, 6), 2, 3, keel::MutArrayRef<u8>(cm, 6));
+    CHECK(cm[0] == 1 && cm[1] == 4 && cm[2] == 2 && cm[5] == 6);
+    CHECK(im::count_nonzero_u8(keel::ArrayRef<u8>(rm, 6)) == 6);
+
+    const f64 lvals[4] = {2.0, 0.0, 1.0, 2.0};
+    keel::Array<f64> lidx;
+    keel::Array<usize> loff;
+    CHECK(im::label2idx_csr(keel::ArrayRef<f64>(lvals, 4), lidx, loff) == 2);
+    CHECK(loff.size() == 3 && loff[0] == 0 && loff[1] == 1 && loff[2] == 3);
+    CHECK(lidx[0] == 3.0 && lidx[1] == 1.0 && lidx[2] == 4.0);
+
+    const u16 c4[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    u16 c4o[2]{};
+    im::crop_4d(keel::ArrayRef<u16>(c4, 8), 2, 2, 2, 1, 1, 1, 0, 1, 1, 2, keel::MutArrayRef<u16>(c4o, 2));
+    CHECK(c4o[0] == 4 && c4o[1] == 8);
+
+    const u8 u8a[2] = {0, 255};
+    u16 u16o[2]{};
+    im::u8_to_u16_bitrep(keel::ArrayRef<u8>(u8a, 2), keel::MutArrayRef<u16>(u16o, 2));
+    CHECK(u16o[0] == 0 && u16o[1] == 65535);
+
+    const f64 mg[3] = {1.0, 2.0, 5.0};
+    f64 mgo[3]{};
+    im::mat2gray_f64(keel::ArrayRef<f64>(mg, 3), Limits<f64>::quiet_nan(), Limits<f64>::quiet_nan(),
+                     keel::MutArrayRef<f64>(mgo, 3));
+    CHECK_NEAR(mgo[0], 0.0, 1e-12);
+    CHECK_NEAR(mgo[1], 0.25, 1e-12);
+    CHECK_NEAR(mgo[2], 1.0, 1e-12);
+
+    const f64 bb_in[2] = {64.0, 17.0};
+    f64 bb_out[2]{};
+    CHECK(im::bestblk_compute(keel::ArrayRef<f64>(bb_in, 2), 16, keel::MutArrayRef<f64>(bb_out, 2)));
+    CHECK(bb_out[0] == 16.0 && bb_out[1] == 9.0);
+    CHECK(im::ceil_pow2(9) == 16);
+
+    const u8 u16_be[4] = {0x01u, 0x02u, 0xFFu, 0xFEu};
+    u16 u16_dec[2]{};
+    im::dicom_decode_u16(keel::ByteRef(u16_be, 4), true, keel::MutArrayRef<u16>(u16_dec, 2));
+    CHECK(u16_dec[0] == 0x0102u && u16_dec[1] == 0xFFFEu);
+    const keel::String priv = im::dicom_format_private_tag(0x0019u, 0x10A5u);
+    u16 pg = 0u, pe = 0u;
+    CHECK(priv == "Private_0019_10A5");
+    CHECK(im::dicom_parse_private_tag(priv.as_ref(), pg, pe) && pg == 0x0019u && pe == 0x10A5u);
+
+    const f64 lab_in[4] = {0.0, 1.4, 2.6, -1.0};
+    i32 lab_out[4]{};
+    CHECK(im::extract_rounded_labels(keel::ArrayRef<f64>(lab_in, 4), keel::MutArrayRef<i32>(lab_out, 4)) == 3);
+    CHECK(lab_out[0] == 0 && lab_out[1] == 1 && lab_out[2] == 3 && lab_out[3] == 0);
+    CHECK(im::is_known_regionprop_name("Centroid") && !im::is_known_regionprop_name("BogusProp"));
+
+    usize lut_n = 0u;
+    CHECK(im::validate_applylut_length(512u, lut_n) == 0 && lut_n == 3u);
+    CHECK(im::validate_applylut_length(0u, lut_n) == 1);
+    u8 nhood[4]{};
+    im::makelut_fill_neighborhood(10u, 4, keel::MutArrayRef<u8>(nhood, 4));
+    CHECK(nhood[0] == 1u && nhood[1] == 0u && nhood[2] == 1u && nhood[3] == 0u);
+
+    const f64 cg_colors[6] = {0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+    f64 cg_out[9]{};
+    im::colorgradient_interp(keel::ArrayRef<f64>(cg_colors, 6), 2u, keel::ArrayRef<f64>{}, 3,
+                             keel::MutArrayRef<f64>(cg_out, 9));
+    CHECK_NEAR(cg_out[1], 0.5, 1e-12);
+    CHECK_NEAR(cg_out[7], 0.5, 1e-12);
+
+    const f64 cvals[4] = {0.0, 0.5, 0.5, 1.0};
+    keel::Array<f64> contrast_cm;
+    usize cm_rows = 0u;
+    CHECK(im::contrast_gray_colormap(keel::ArrayRef<f64>(cvals, 4), 4, contrast_cm, cm_rows) == 0);
+    CHECK(cm_rows > 0u && contrast_cm.size() == 3u * cm_rows);
+
+    const f64 hdr_in[2] = {1.0, 4.0};
+    f64 hdr_out[2]{};
+    CHECK(im::tonemap_log_normalize(keel::ArrayRef<f64>(hdr_in, 2), keel::MutArrayRef<f64>(hdr_out, 2)) == 1);
+    CHECK_NEAR(hdr_out[0], 0.0, 1e-12);
+    CHECK_NEAR(hdr_out[1], 1.0, 1e-12);
+
+    const f64 base_f[3] = {1.0, 2.0, 3.0};
+    const f64 filt_f[3] = {10.0, 20.0, 30.0};
+    const u8 mask_f[3] = {1u, 0u, 1u};
+    f64 sel_out[3]{};
+    im::select_by_mask_f64(keel::ArrayRef<f64>(base_f, 3), keel::ArrayRef<f64>(filt_f, 3),
+                            keel::ArrayRef<u8>(mask_f, 3), keel::MutArrayRef<f64>(sel_out, 3));
+    CHECK_NEAR(sel_out[0], 10.0, 1e-12);
+    CHECK_NEAR(sel_out[1], 2.0, 1e-12);
+    CHECK_NEAR(sel_out[2], 30.0, 1e-12);
+}
+
 } // namespace
 
 int main(i32 argc, char** argv) {
@@ -2094,6 +2205,7 @@ int main(i32 argc, char** argv) {
     test_features_and_segment();
     test_hardening_regressions();
     test_simd_and_fast_paths();
+    test_batch_helpers();
 
     if (g_failures == 0) {
         keel::println("ALL stem::image TESTS PASSED");
