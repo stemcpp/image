@@ -731,11 +731,11 @@ void gaussian_filter_pages(VolRef<f64> src, f64 sigma, i32 ksize, bool zero_pad,
     keel::ArenaTemp scratch = keel::get_scratch(alloc);
     for (usize p = 0u; p < P; ++p) {
         const usize base = p * plane;
-        (void)gaussian_filter_2d(
+        keel::discard(gaussian_filter_2d(
             MatRef<f64>(ArrayRef<f64>(src.data() + base, plane), H, W),
             sigma, ksize, zero_pad,
             MutMatRef<f64>(MutArrayRef<f64>(dst.data() + base, plane), H, W),
-            scratch.allocator());
+            scratch.allocator()));
     }
 }
 

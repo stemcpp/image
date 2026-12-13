@@ -1620,7 +1620,7 @@ void test_simd_and_fast_paths() {
         f64 cols4[4]{}; // 2x2 sliding -> 4x1? (3-2+1)*(2-2+1) = 2 cols of height 4 => 8
         f64 cols8[8]{};
         im::im2col_sliding(src6, cols8, 3u, 2u, 2u, 2u);
-        (void)cols4;
+        keel::unused(cols4);
         CHECK_NEAR(cols8[0], 1.0, 1e-15);
         CHECK_NEAR(cols8[7], 6.0, 1e-15);
     }
@@ -1651,15 +1651,15 @@ void dump_reference_outputs() {
         const f64 g[3] = {0.5, 0.25, 0.1};
         const f64 b[3] = {0.8, 0.6, 0.3};
         f64 gr[3]{}, c0[3]{}, c1[3]{}, c2[3]{};
-        (void)im::rgb_to_gray_planar(r, g, b, gr);
+        keel::discard(im::rgb_to_gray_planar(r, g, b, gr));
         dump_ref_vec("rgb2gray", gr);
 
-        (void)im::rgb_to_hsv_planar(r, g, b, c0, c1, c2);
+        keel::discard(im::rgb_to_hsv_planar(r, g, b, c0, c1, c2));
         f64 hsv_all[9] = {c0[0], c0[1], c0[2], c1[0], c1[1], c1[2], c2[0], c2[1], c2[2]};
         dump_ref_vec("rgb2hsv", hsv_all);
 
         f64 rr[3]{}, gg[3]{}, bb[3]{};
-        (void)im::hsv_to_rgb_planar(c0, c1, c2, rr, gg, bb);
+        keel::discard(im::hsv_to_rgb_planar(c0, c1, c2, rr, gg, bb));
         f64 hsv_rt[9] = {rr[0], rr[1], rr[2], gg[0], gg[1], gg[2], bb[0], bb[1], bb[2]};
         dump_ref_vec("hsv2rgb", hsv_rt);
 
@@ -1670,18 +1670,18 @@ void dump_reference_outputs() {
         const f64 yiq_rgb_v[3] = {yiq_rgb.c0, yiq_rgb.c1, yiq_rgb.c2};
         dump_ref_vec("ntsc2rgb", yiq_rgb_v);
 
-        (void)im::rgb_to_ycbcr_planar(r, g, b, c0, c1, c2);
+        keel::discard(im::rgb_to_ycbcr_planar(r, g, b, c0, c1, c2));
         f64 ycbcr_all[9] = {c0[0], c0[1], c0[2], c1[0], c1[1], c1[2], c2[0], c2[1], c2[2]};
         dump_ref_vec("rgb2ycbcr", ycbcr_all);
-        (void)im::ycbcr_to_rgb_planar(c0, c1, c2, rr, gg, bb);
+        keel::discard(im::ycbcr_to_rgb_planar(c0, c1, c2, rr, gg, bb));
         f64 ycbcr_rt[9] = {rr[0], rr[1], rr[2], gg[0], gg[1], gg[2], bb[0], bb[1], bb[2]};
         dump_ref_vec("ycbcr2rgb", ycbcr_rt);
 
-        (void)im::rgb_to_xyz_planar(r, g, b, c0, c1, c2);
+        keel::discard(im::rgb_to_xyz_planar(r, g, b, c0, c1, c2));
         f64 xyz_all[9] = {c0[0], c0[1], c0[2], c1[0], c1[1], c1[2], c2[0], c2[1], c2[2]};
         dump_ref_vec("rgb2xyz", xyz_all);
 
-        (void)im::rgb_to_lab_planar(r, g, b, c0, c1, c2);
+        keel::discard(im::rgb_to_lab_planar(r, g, b, c0, c1, c2));
         f64 lab_all[9] = {c0[0], c0[1], c0[2], c1[0], c1[1], c1[2], c2[0], c2[1], c2[2]};
         dump_ref_vec("rgb2lab", lab_all);
     }
@@ -1715,8 +1715,8 @@ void dump_reference_outputs() {
     {
         f64 m[36]{}, r[36]{}, g[36]{}, b[36]{};
         for (usize i = 0; i < 36; ++i) m[i] = as<f64>(i + 1) * 5.0;
-        (void)im::demosaic_mhc(mref(m, 6, 6), im::BayerPattern::Rggb, 255.0, mmref(r, 6, 6),
-                               mmref(g, 6, 6), mmref(b, 6, 6));
+        keel::discard(im::demosaic_mhc(mref(m, 6, 6), im::BayerPattern::Rggb, 255.0, mmref(r, 6, 6),
+                                       mmref(g, 6, 6), mmref(b, 6, 6)));
         const f64 interior[6] = {r[14], r[21], g[14], g[21], b[14], b[21]};
         dump_ref_vec("demosaic_interior", interior);
     }
@@ -1726,7 +1726,7 @@ void dump_reference_outputs() {
         const f64 ti[16] = {0.0, 0.25, 0.5,  0.75, 0.25, 0.5, 0.75, 1.0,
                             0.5, 0.75, 1.0,  0.0,  0.75, 1.0, 0.0,  0.25};
         f64 glcm[16]{};
-        (void)im::graycomatrix(mref(ti, 4, 4), 4, 0, 1, 0.0, 1.0, false, mmref(glcm, 4, 4));
+        keel::discard(im::graycomatrix(mref(ti, 4, 4), 4, 0, 1, 0.0, 1.0, false, mmref(glcm, 4, 4)));
         dump_ref_vec("glcm", glcm);
         const im::GlcmProps gp = im::graycoprops(mref(glcm, 4, 4)).value();
         const f64 gpv[4] = {gp.contrast, gp.correlation, gp.energy, gp.homogeneity};
@@ -1739,9 +1739,9 @@ void dump_reference_outputs() {
         const f64 g[3] = {0.4, 0.5, 0.2};
         const f64 b[3] = {0.5, 0.2, 0.7};
         f64 or1[3]{}, og1[3]{}, ob1[3]{};
-        (void)im::chromadapt_planar(r, g, b, im::Color3{0.8, 0.7, 0.6},
-                                    im::ChromAdaptMethod::Bradford, im::RgbColorSpace::Srgb, or1,
-                                    og1, ob1);
+        keel::discard(im::chromadapt_planar(r, g, b, im::Color3{0.8, 0.7, 0.6},
+                                            im::ChromAdaptMethod::Bradford, im::RgbColorSpace::Srgb, or1,
+                                            og1, ob1));
         const f64 ca1[9] = {or1[0], or1[1], or1[2], og1[0], og1[1], og1[2], ob1[0], ob1[1], ob1[2]};
         dump_ref_vec("chromadapt_bradford", ca1);
     }
@@ -1771,19 +1771,19 @@ void dump_reference_outputs() {
         f64 g4[16]{};
         for (usize i = 0; i < 16; ++i) g4[i] = as<f64>(i + 1);
         f64 r_cub[36]{};
-        (void)im::resize_2d(mref(g4, 4, 4),
-                            im::Resize2DOptions{1.5, 1.5, im::ResizeKernel::Cubic, true},
-                            mmref(r_cub, 6, 6));
+        keel::discard(im::resize_2d(mref(g4, 4, 4),
+                                    im::Resize2DOptions{1.5, 1.5, im::ResizeKernel::Cubic, true},
+                                    mmref(r_cub, 6, 6)));
         dump_ref_vec("resize_cubic", r_cub);
 
         const im::ImageDims2D dims = im::rotate_2d_dims(4, 4, 30.0, false);
         keel::Array<f64> rot(dims.height * dims.width, 0.0);
-        (void)im::rotate_2d(mref(g4, 4, 4), 30.0, im::RotateInterp::Bilinear, false,
-                            mmref(rot, dims.height, dims.width));
+        keel::discard(im::rotate_2d(mref(g4, 4, 4), 30.0, im::RotateInterp::Bilinear, false,
+                                    mmref(rot, dims.height, dims.width)));
         dump_ref_vec("rotate_30_bilin", rot.as_ref());
 
         f64 pyr_r[4]{};
-        (void)im::pyramid_reduce_2d(mref(g4, 4, 4), mmref(pyr_r, 2, 2));
+        keel::discard(im::pyramid_reduce_2d(mref(g4, 4, 4), mmref(pyr_r, 2, 2)));
         dump_ref_vec("pyr_reduce", pyr_r);
     }
 
@@ -1791,7 +1791,7 @@ void dump_reference_outputs() {
     {
         const f64 hd_r[9] = {0, 0, 0, 0, 1, 0, 0, 0, 0};
         f64 fs_r[9]{};
-        (void)im::fsamp2(mref(hd_r, 3, 3), mmref(fs_r, 3, 3));
+        keel::discard(im::fsamp2(mref(hd_r, 3, 3), mmref(fs_r, 3, 3)));
         dump_ref_vec("fsamp2_real", fs_r);
 
         const c64 hd_c[9] = {
@@ -1799,7 +1799,7 @@ void dump_reference_outputs() {
             c64(8.0, 0.0), c64(3.0, 0.0),  c64(6.0, 0.0), c64(9.0, 0.0),
         };
         c64 fs_c[9]{};
-        (void)im::fsamp2(mref(hd_c, 3, 3), mmref(fs_c, 3, 3));
+        keel::discard(im::fsamp2(mref(hd_c, 3, 3), mmref(fs_c, 3, 3)));
         f64 fs_c_flat[18]{};
         for (usize i = 0; i < 9; ++i) {
             fs_c_flat[2 * i] = fs_c[i].real();
@@ -1817,17 +1817,17 @@ void dump_reference_outputs() {
         f64 a[25]{};
         for (usize i = 0; i < 25; ++i) a[i] = as<f64>(i + 1) / 25.0;
         f64 bf[25]{}, gf[25]{};
-        (void)im::box_filter_2d_replicate(mref(a, 5, 5), 3, mmref(bf, 5, 5));
+        keel::discard(im::box_filter_2d_replicate(mref(a, 5, 5), 3, mmref(bf, 5, 5)));
         dump_ref_vec("imboxfilt", bf);
-        (void)im::guided_filter_gray(mref(a, 5, 5), {}, 3, 0.01, mmref(gf, 5, 5));
+        keel::discard(im::guided_filter_gray(mref(a, 5, 5), {}, 3, 0.01, mmref(gf, 5, 5)));
         dump_ref_vec("imguidedfilter", gf);
 
         f64 sl[2]{};
-        (void)im::stretchlim_unit(mref(a, 25, 1), 65536, 0.01, 0.99, sl);
+        keel::discard(im::stretchlim_unit(mref(a, 25, 1), 65536, 0.01, 0.99, sl));
         dump_ref_vec("stretchlim", sl);
 
         f64 adj[25]{};
-        (void)im::imadjust_unit(a, 0.2, 0.8, 0.1, 0.9, 1.5, adj);
+        keel::discard(im::imadjust_unit(a, 0.2, 0.8, 0.1, 0.9, 1.5, adj));
         dump_ref_vec("imadjust", adj);
 
         f64 mt2[2]{};
@@ -1842,19 +1842,19 @@ void dump_reference_outputs() {
                            0.3, 0.7, 0.8, 0.4, 0.2, 0.3, 0.5, 0.1};
         const u8 se[9] = {0, 1, 0, 1, 1, 1, 0, 1, 0};
         f64 er[16]{}, di[16]{}, hm[16]{}, hmin[16]{};
-        (void)im::morph_erode(mref(a, 4, 4), mref(se, 3, 3), mmref(er, 4, 4));
-        (void)im::morph_dilate(mref(a, 4, 4), mref(se, 3, 3), mmref(di, 4, 4));
+        keel::discard(im::morph_erode(mref(a, 4, 4), mref(se, 3, 3), mmref(er, 4, 4)));
+        keel::discard(im::morph_dilate(mref(a, 4, 4), mref(se, 3, 3), mmref(di, 4, 4)));
         dump_ref_vec("imerode_f64", er);
         dump_ref_vec("imdilate_f64", di);
 
         u8 rmax[16]{}, rmin[16]{};
-        (void)im::imregionalmax_2d(mref(a, 4, 4), 8, mmref(rmax, 4, 4));
-        (void)im::imregionalmin_2d(mref(a, 4, 4), 8, mmref(rmin, 4, 4));
+        keel::discard(im::imregionalmax_2d(mref(a, 4, 4), 8, mmref(rmax, 4, 4)));
+        keel::discard(im::imregionalmin_2d(mref(a, 4, 4), 8, mmref(rmin, 4, 4)));
         dump_ref_u8("imregionalmax", rmax);
         dump_ref_u8("imregionalmin", rmin);
 
-        (void)im::imhmax_2d(mref(a, 4, 4), 0.25, 8, mmref(hm, 4, 4));
-        (void)im::imhmin_2d(mref(a, 4, 4), 0.25, 8, mmref(hmin, 4, 4));
+        keel::discard(im::imhmax_2d(mref(a, 4, 4), 0.25, 8, mmref(hm, 4, 4)));
+        keel::discard(im::imhmin_2d(mref(a, 4, 4), 0.25, 8, mmref(hmin, 4, 4)));
         dump_ref_vec("imhmax", hm);
         dump_ref_vec("imhmin", hmin);
 
@@ -1863,7 +1863,7 @@ void dump_reference_outputs() {
             1, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0,
         };
         u8 filled[25]{};
-        (void)im::imfill_holes(mref(hole, 5, 5), 4, mmref(filled, 5, 5));
+        keel::discard(im::imfill_holes(mref(hole, 5, 5), 4, mmref(filled, 5, 5)));
         dump_ref_u8("imfill_bin", filled);
     }
 
@@ -1883,21 +1883,21 @@ void dump_reference_outputs() {
         const f64 x[9] = {1, 4, 7, 2, 5, 8, 3, 6, 9};
         const f64 k[4] = {1, 3, 2, 4};
         f64 f_fc[16]{}, f_fv[16]{}, f_fr[16]{}, f_sc[9]{}, f_sv[9]{};
-        (void)im::imfilter_2d(mref(x, 3, 3), mref(k, 2, 2),
-                              im::ImfilterOptions{im::PadMode::Constant, 0.0, true, false},
-                              mmref(f_fc, 4, 4));
-        (void)im::imfilter_2d(mref(x, 3, 3), mref(k, 2, 2),
-                              im::ImfilterOptions{im::PadMode::Constant, 0.0, true, true},
-                              mmref(f_fv, 4, 4));
-        (void)im::imfilter_2d(mref(x, 3, 3), mref(k, 2, 2),
-                              im::ImfilterOptions{im::PadMode::Replicate, 0.0, true, false},
-                              mmref(f_fr, 4, 4));
-        (void)im::imfilter_2d(mref(x, 3, 3), mref(k, 2, 2),
-                              im::ImfilterOptions{im::PadMode::Constant, 0.0, false, false},
-                              mmref(f_sc, 3, 3));
-        (void)im::imfilter_2d(mref(x, 3, 3), mref(k, 2, 2),
-                              im::ImfilterOptions{im::PadMode::Constant, 0.0, false, true},
-                              mmref(f_sv, 3, 3));
+        keel::discard(im::imfilter_2d(mref(x, 3, 3), mref(k, 2, 2),
+                                      im::ImfilterOptions{im::PadMode::Constant, 0.0, true, false},
+                                      mmref(f_fc, 4, 4)));
+        keel::discard(im::imfilter_2d(mref(x, 3, 3), mref(k, 2, 2),
+                                      im::ImfilterOptions{im::PadMode::Constant, 0.0, true, true},
+                                      mmref(f_fv, 4, 4)));
+        keel::discard(im::imfilter_2d(mref(x, 3, 3), mref(k, 2, 2),
+                                      im::ImfilterOptions{im::PadMode::Replicate, 0.0, true, false},
+                                      mmref(f_fr, 4, 4)));
+        keel::discard(im::imfilter_2d(mref(x, 3, 3), mref(k, 2, 2),
+                                      im::ImfilterOptions{im::PadMode::Constant, 0.0, false, false},
+                                      mmref(f_sc, 3, 3)));
+        keel::discard(im::imfilter_2d(mref(x, 3, 3), mref(k, 2, 2),
+                                      im::ImfilterOptions{im::PadMode::Constant, 0.0, false, true},
+                                      mmref(f_sv, 3, 3)));
         dump_ref_vec("imfilter_full_corr", f_fc);
         dump_ref_vec("imfilter_full_conv", f_fv);
         dump_ref_vec("imfilter_full_repl", f_fr);
@@ -1908,9 +1908,9 @@ void dump_reference_outputs() {
         for (usize i = 0; i < 16; ++i) a16[i] = keel::sin(as<f64>(i + 1) * 0.7) * 5.0 + 10.0;
         f64 m2[16]{}, sf[16]{}, rf[16]{}, w2[16]{};
         const u8 dom9[9] = {1, 1, 1, 1, 1, 1, 1, 1, 1};
-        (void)im::medfilt2(mref(a16, 4, 4), 3, 3, mmref(m2, 4, 4));
-        (void)im::stdfilt_2d(mref(a16, 4, 4), mref(dom9, 3, 3), mmref(sf, 4, 4));
-        (void)im::rangefilt_2d(mref(a16, 4, 4), mref(dom9, 3, 3), mmref(rf, 4, 4));
+        keel::discard(im::medfilt2(mref(a16, 4, 4), 3, 3, mmref(m2, 4, 4)));
+        keel::discard(im::stdfilt_2d(mref(a16, 4, 4), mref(dom9, 3, 3), mmref(sf, 4, 4)));
+        keel::discard(im::rangefilt_2d(mref(a16, 4, 4), mref(dom9, 3, 3), mmref(rf, 4, 4)));
         const f64 wnoise =
             im::wiener2_2d(mref(a16, 4, 4), 3, 3, Limits<f64>::quiet_nan(), mmref(w2, 4, 4))
                 .value();
@@ -1922,25 +1922,25 @@ void dump_reference_outputs() {
         dump_ref_vec("wiener2_noise", wn);
 
         f64 cm2[16 * 9]{};
-        (void)im::convmtx2(mref(k, 2, 2), 3, 3, mmref(cm2, 16, 9));
+        keel::discard(im::convmtx2(mref(k, 2, 2), 3, 3, mmref(cm2, 16, 9)));
         dump_ref_vec("convmtx2", ArrayRef<f64>(cm2, 16 * 9));
     }
 
     // 13. Transforms & deconvolution
     {
         f64 dm[16]{};
-        (void)im::dct_matrix(mmref(dm, 4, 4));
+        keel::discard(im::dct_matrix(mmref(dm, 4, 4)));
         dump_ref_vec("dctmtx", dm);
 
         f64 a16[16]{}, d2[16]{}, id2[16]{};
         for (usize i = 0; i < 16; ++i) a16[i] = as<f64>(i + 1) * 0.5;
-        (void)im::dct_2d(mref(a16, 4, 4), mmref(d2, 4, 4));
-        (void)im::idct_2d(mref(d2, 4, 4), mmref(id2, 4, 4));
+        keel::discard(im::dct_2d(mref(a16, 4, 4), mmref(d2, 4, 4)));
+        keel::discard(im::idct_2d(mref(d2, 4, 4), mmref(id2, 4, 4)));
         dump_ref_vec("dct2", d2);
         dump_ref_vec("idct2", id2);
 
         f64 sat[25]{};
-        (void)im::integral_image_2d(mref(a16, 4, 4), mmref(sat, 5, 5));
+        keel::discard(im::integral_image_2d(mref(a16, 4, 4), mmref(sat, 5, 5)));
         dump_ref_vec("integral2d", sat);
 
         const f64 t2[4] = {1, 3, 2, 4};
@@ -1951,12 +1951,12 @@ void dump_reference_outputs() {
         b5[1 * 5 + 2] = 0.3;
         b5[2 * 5 + 2] = 0.4;
         f64 nxc[36]{};
-        (void)im::normxcorr2(mref(t2, 2, 2), mref(b5, 5, 5), mmref(nxc, 6, 6));
+        keel::discard(im::normxcorr2(mref(t2, 2, 2), mref(b5, 5, 5), mmref(nxc, 6, 6)));
         dump_ref_vec("normxcorr2", nxc);
 
         const auto psf = im::fspecial_gaussian(3, 3, 0.8).value();
         c64 otf[16]{};
-        (void)im::psf_to_otf(psf.view(), mmref(otf, 4, 4));
+        keel::discard(im::psf_to_otf(psf.view(), mmref(otf, 4, 4)));
         f64 otf_flat[32]{};
         for (usize i = 0; i < 16; ++i) {
             otf_flat[2 * i] = otf[i].real();
@@ -1966,13 +1966,13 @@ void dump_reference_outputs() {
 
         keel::Array<f64> et_in(8 * 8, 0.0), et_out(8 * 8, 0.0);
         for (usize i = 0; i < 64; ++i) et_in[i] = keel::cos(as<f64>(i) * 0.3) * 0.5 + 0.5;
-        (void)im::edgetaper_2d(mref(et_in, 8, 8), psf.view(), mmref(et_out, 8, 8));
+        keel::discard(im::edgetaper_2d(mref(et_in, 8, 8), psf.view(), mmref(et_out, 8, 8)));
         dump_ref_vec("edgetaper", et_out.as_ref());
 
         f64 wnr_out[64]{};
         const f64 ns[1] = {0.01};
         const f64 ic[1] = {1.0};
-        (void)im::deconvwnr_2d(mref(et_in, 8, 8), psf.view(), ns, ic, mmref(wnr_out, 8, 8));
+        keel::discard(im::deconvwnr_2d(mref(et_in, 8, 8), psf.view(), ns, ic, mmref(wnr_out, 8, 8)));
         dump_ref_vec("deconvwnr", wnr_out);
     }
 
@@ -1989,7 +1989,7 @@ void dump_reference_outputs() {
         dump_ref_vec("bwlabel8", lab_f);
 
         u8 per[25]{};
-        (void)im::bwperim_2d(mref(bw, 5, 5), 4, mmref(per, 5, 5));
+        keel::discard(im::bwperim_2d(mref(bw, 5, 5), 4, mmref(per, 5, 5)));
         dump_ref_u8("bwperim4", per);
 
         const f64 eu8 = im::bweuler_2d(mref(bw, 5, 5), 8).value();
@@ -1998,7 +1998,7 @@ void dump_reference_outputs() {
         dump_ref_vec("bweuler", euv);
 
         f64 dist[25]{};
-        (void)im::bwdist_euclidean_2d(mref(bw, 5, 5), mmref(dist, 5, 5));
+        keel::discard(im::bwdist_euclidean_2d(mref(bw, 5, 5), mmref(dist, 5, 5)));
         dump_ref_vec("bwdist", dist);
 
         const auto props =
@@ -2018,12 +2018,12 @@ void dump_reference_outputs() {
     {
         const f64 a[12] = {1, 2, 3, 4, 5, 6, 9, 10, 11, 16, 17, 18};
         f64 gx[12]{}, gy[12]{};
-        (void)im::imgradientxy_2d(mref(a, 3, 4), im::GradientMethod::Sobel, mmref(gx, 3, 4),
-                                  mmref(gy, 3, 4));
+        keel::discard(im::imgradientxy_2d(mref(a, 3, 4), im::GradientMethod::Sobel, mmref(gx, 3, 4),
+                                          mmref(gy, 3, 4)));
         dump_ref_vec("gradxy_sobel_x", gx);
         dump_ref_vec("gradxy_sobel_y", gy);
-        (void)im::imgradientxy_2d(mref(a, 3, 4), im::GradientMethod::Central, mmref(gx, 3, 4),
-                                  mmref(gy, 3, 4));
+        keel::discard(im::imgradientxy_2d(mref(a, 3, 4), im::GradientMethod::Central, mmref(gx, 3, 4),
+                                          mmref(gy, 3, 4)));
         dump_ref_vec("gradxy_central_x", gx);
         dump_ref_vec("gradxy_central_y", gy);
 
@@ -2031,21 +2031,21 @@ void dump_reference_outputs() {
         for (usize c = 2; c <= 5; ++c) {
             for (usize r = 2; r <= 5; ++r) sq[c * 8 + r] = 1.0;
         }
-        (void)im::cornermetric_2d(mref(sq, 8, 8), im::CornerMethod::Harris, 0.04, {},
-                                  mmref(cm, 8, 8));
+        keel::discard(im::cornermetric_2d(mref(sq, 8, 8), im::CornerMethod::Harris, 0.04, {},
+                                          mmref(cm, 8, 8)));
         dump_ref_vec("corner_harris", cm.as_ref());
 
         const f64 px[4] = {1.0, 4.0, 4.0, 1.0};
         const f64 py[4] = {1.0, 1.0, 4.0, 4.0};
         u8 pm[36]{};
-        (void)im::poly2mask_2d(px, py, mmref(pm, 6, 6));
+        keel::discard(im::poly2mask_2d(px, py, mmref(pm, 6, 6)));
         dump_ref_u8("poly2mask", pm);
 
         f64 gimg[16]{}, gdist[16]{};
         for (usize i = 0; i < 16; ++i) gimg[i] = 1.0 + 0.2 * as<f64>(i);
         const usize s0[1] = {0};
-        (void)im::graydist_2d(mref(gimg, 4, 4), s0, im::GeodesicMetric::QuasiEuclidean,
-                              mmref(gdist, 4, 4));
+        keel::discard(im::graydist_2d(mref(gimg, 4, 4), s0, im::GeodesicMetric::QuasiEuclidean,
+                                      mmref(gdist, 4, 4)));
         dump_ref_vec("graydist_qe", gdist);
 
         keel::Array<f64> hf(5 * 5, 0.0), ho(5 * 5, 0.0);
@@ -2055,7 +2055,7 @@ void dump_reference_outputs() {
         u8 hm[25]{};
         hm[2 * 5 + 2] = 1;
         hm[2 * 5 + 3] = 1;
-        (void)im::regionfill_2d(mref(hf, 5, 5), mref(hm, 5, 5), mmref(ho, 5, 5));
+        keel::discard(im::regionfill_2d(mref(hf, 5, 5), mref(hm, 5, 5), mmref(ho, 5, 5)));
         dump_ref_vec("regionfill", ho.as_ref());
 
         keel::Array<f64> gw_in(8 * 8, 0.0), gw_out(8 * 8, 0.0);
@@ -2064,7 +2064,7 @@ void dump_reference_outputs() {
                 gw_in[c * 8 + r] = keel::sin(as<f64>(r) * 0.5) + keel::cos(as<f64>(c) * 0.3);
             }
         }
-        (void)im::gradientweight_2d(mref(gw_in, 8, 8), 1.5, 1.5, 2.0, 0.1, mmref(gw_out, 8, 8));
+        keel::discard(im::gradientweight_2d(mref(gw_in, 8, 8), 1.5, 1.5, 2.0, 0.1, mmref(gw_out, 8, 8)));
         dump_ref_vec("gradientweight", gw_out.as_ref());
     }
 }

@@ -595,11 +595,11 @@ void deconvwnr_pages(VolRef<f64> img, MatRef<f64> psf, ArrayRef<f64> su,
     const usize P = img.extent(2);
     const usize plane = H * W;
     for (usize pg = 0u; pg < P; ++pg) {
-        (void)deconvwnr_2d(
+        keel::discard(deconvwnr_2d(
             MatRef<f64>(ArrayRef<f64>(img.data() + pg * plane, plane), H, W),
             psf, su, sx,
             MutMatRef<f64>(MutArrayRef<f64>(out.data() + pg * plane, plane), H, W),
-            alloc);
+            alloc));
     }
 }
 

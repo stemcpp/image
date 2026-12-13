@@ -1304,10 +1304,10 @@ Error imfill_holes(MatRef<u8> bw, i32 conn, MutMatRef<u8> out, Allocator* alloc)
         const u8* bw_col = bw_col_major + col_off;
         u8* ext_col = ext_data + col_off;
         if (bw_col[0] == u8{0} && ext_col[0] == u8{0}) {
-            (void)expand_col_span(c, 0, bw_col, ext_col);
+            keel::discard(expand_col_span(c, 0, bw_col, ext_col));
         }
         if (bw_col[h - 1] == u8{0} && ext_col[h - 1] == u8{0}) {
-            (void)expand_col_span(c, h - 1, bw_col, ext_col);
+            keel::discard(expand_col_span(c, h - 1, bw_col, ext_col));
         }
     }
 
