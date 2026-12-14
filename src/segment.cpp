@@ -168,6 +168,58 @@ Result<f64> dice_coeff(ArrayRef<u8> a, ArrayRef<u8> b) noexcept {
     return (denom == 0) ? 1.0 : (2.0 * as<f64>(inter) / as<f64>(denom));
 }
 
+namespace {
+
+template <bool IsDice>
+Result<Array<f64>> multilabel_similarity_impl(ArrayRef<f64> a, ArrayRef<f64> b, Allocator* alloc) {
+    if (a.size() != b.size()) {
+        return ErrorCode::InvalidArgument;
+    }
+    i32 max_lab = 0;
+    for (usize i = 0; i < a.size(); ++i) {
+        if (keel::is_finite(a[i])) {
+            const i32 la = as<i32>(keel::round(a[i]));
+            if (la > max_lab) max_lab = la;
+        }
+        if (keel::is_finite(b[i])) {
+            const i32 lb = as<i32>(keel::round(b[i]));
+            if (lb > max_lab) max_lab = lb;
+        }
+    }
+    Array<f64> out(alloc);
+    if (max_lab <= 0) {
+        return out;
+    }
+    const usize kl = as<usize>(max_lab);
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<usize> cnt_a(kl, usize{0}, scratch.allocator());
+    Array<usize> cnt_b(kl, usize{0}, scratch.allocator());
+    Array<usize> cnt_i(kl, usize{0}, scratch.allocator());
+
+    for (usize i = 0; i < a.size(); ++i) {
+        const i32 la = keel::is_finite(a[i]) ? as<i32>(keel::round(a[i])) : 0;
+        const i32 lb = keel::is_finite(b[i]) ? as<i32>(keel::round(b[i])) : 0;
+        if (la >= 1) cnt_a[as<usize>(la - 1)] += 1u;
+        if (lb >= 1) cnt_b[as<usize>(lb - 1)] += 1u;
+        if (la >= 1 && la == lb) cnt_i[as<usize>(la - 1)] += 1u;
+    }
+
+    out.resize(kl);
+    for (usize k = 0; k < kl; ++k) {
+        const usize inter = cnt_i[k];
+        if constexpr (IsDice) {
+            const usize denom = cnt_a[k] + cnt_b[k];
+            out[k] = (denom == 0u) ? kNaN : (2.0 * as<f64>(inter) / as<f64>(denom));
+        } else {
+            const usize uni = cnt_a[k] + cnt_b[k] - inter;
+            out[k] = (uni == 0u) ? kNaN : (as<f64>(inter) / as<f64>(uni));
+        }
+    }
+    return out;
+}
+
+} // namespace
+
 Result<f64> jaccard_index(ArrayRef<u8> a, ArrayRef<u8> b) noexcept {
     if (a.size() != b.size()) {
         return ErrorCode::InvalidArgument;
@@ -181,6 +233,14 @@ Result<f64> jaccard_index(ArrayRef<u8> a, ArrayRef<u8> b) noexcept {
         if (av || bv) ++uni;
     }
     return (uni == 0) ? 1.0 : (as<f64>(inter) / as<f64>(uni));
+}
+
+Result<Array<f64>> dice_multilabel(ArrayRef<f64> a, ArrayRef<f64> b, Allocator* alloc) {
+    return multilabel_similarity_impl<true>(a, b, alloc);
+}
+
+Result<Array<f64>> jaccard_multilabel(ArrayRef<f64> a, ArrayRef<f64> b, Allocator* alloc) {
+    return multilabel_similarity_impl<false>(a, b, alloc);
 }
 
 Error boundarymask_2d(MatRef<i32> labels, i32 conn, MutMatRef<u8> out) noexcept {
@@ -208,17 +268,12 @@ Error boundarymask_2d(MatRef<i32> labels, i32 conn, MutMatRef<u8> out) noexcept 
         for (i32 r = 0; r < h; ++r) {
             const usize idx = as<usize>(c) * height + as<usize>(r);
             const i32 me = labels_col_major[idx];
-            if (me == 0) {
-                out_col_major[idx] = 0;
-                continue;
-            }
             bool is_bnd = false;
             for (i32 k = 0; k < k_cnt; ++k) {
                 const i32 nr = r + dr[k];
                 const i32 nc = c + dc[k];
                 if (nr < 0 || nr >= h || nc < 0 || nc >= w) {
-                    is_bnd = true;
-                    break;
+                    continue;
                 }
                 if (labels_col_major[as<usize>(nc) * height + as<usize>(nr)] != me) {
                     is_bnd = true;
@@ -415,6 +470,116 @@ Error gradientweight_2d(MatRef<f64> img, f64 sigma_x, f64 sigma_y, f64 rolloff_f
     return Error::ok();
 }
 
+Error gradientweight_3d(VolRef<f64> img, f64 sigma_x, f64 sigma_y, f64 sigma_z,
+                        f64 rolloff_factor, f64 weight_cutoff,
+                        MutVolRef<f64> out_weights, Allocator* alloc) {
+    const usize H = img.extent(0);
+    const usize W = img.extent(1);
+    const usize D = img.extent(2);
+    const usize total = H * W * D;
+    if (img.empty() || out_weights.extent(0) != H || out_weights.extent(1) != W ||
+        out_weights.extent(2) != D || !(sigma_x > 0.0) || !is_finite(sigma_x) ||
+        !(sigma_y > 0.0) || !is_finite(sigma_y) || !(sigma_z > 0.0) || !is_finite(sigma_z) ||
+        !(rolloff_factor > 0.0) || !is_finite(rolloff_factor) ||
+        !(weight_cutoff >= 1e-3 && weight_cutoff <= 1.0)) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+
+    const f64* ip = img.data();
+    f64* op = out_weights.data();
+
+    f64 min_i = Limits<f64>::infinity();
+    f64 max_i = -Limits<f64>::infinity();
+    for (usize i = 0; i < total; ++i) {
+        if (ip[i] < min_i) min_i = ip[i];
+        if (ip[i] > max_i) max_i = ip[i];
+    }
+    const f64 abs_max = max(keel::abs(min_i), keel::abs(max_i));
+    const f64 eps_i = keel::nextafter(abs_max, Limits<f64>::infinity()) - abs_max;
+    if (max_i - eps_i * 1000.0 <= min_i) {
+        fill(op, op + total, 1.0);
+        return Error::ok();
+    }
+
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Allocator* a = scratch.allocator();
+    auto build_dog = [&](f64 sigma, i32 r) -> Array<f64> {
+        const usize len = as<usize>(2 * r + 1);
+        Array<f64> h(len, 0.0, a);
+        f64 norm = 0.0;
+        for (i32 k = 0; k < as<i32>(len); ++k) {
+            const i32 x = k - r;
+            h[as<usize>(k)] = -as<f64>(x) * keel::exp(-as<f64>(x * x) / (2.0 * sigma * sigma));
+            if (k < r) norm += h[as<usize>(k)];
+        }
+        if (norm == 0.0) norm = 1.0;
+        for (usize k = 0; k < len; ++k) h[k] /= norm;
+        return h;
+    };
+
+    const i32 rx = as<i32>(keel::ceil(2.0 * sigma_x));
+    const i32 ry = as<i32>(keel::ceil(2.0 * sigma_y));
+    const i32 rz = as<i32>(keel::ceil(2.0 * sigma_z));
+    Array<f64> hx = build_dog(sigma_x, rx);
+    Array<f64> hy = build_dog(sigma_y, ry);
+    Array<f64> hz = build_dog(sigma_z, rz);
+
+    Array<f64> gmag(total, 0.0, a);
+    const i32 hi = as<i32>(H), wi = as<i32>(W), di = as<i32>(D);
+    const usize hw = H * W;
+    f64 gmin = Limits<f64>::infinity();
+    f64 gmax = -Limits<f64>::infinity();
+
+    for (i32 p = 0; p < di; ++p) {
+        for (i32 c = 0; c < wi; ++c) {
+            for (i32 r = 0; r < hi; ++r) {
+                f64 gx = 0.0, gy = 0.0, gz = 0.0;
+                for (i32 kx = 1; kx <= rx; ++kx) {
+                    const i32 cm = max(c - kx, 0);
+                    const i32 cp = min(c + kx, wi - 1);
+                    gx += (ip[as<usize>(p) * hw + as<usize>(cm) * H + as<usize>(r)] -
+                           ip[as<usize>(p) * hw + as<usize>(cp) * H + as<usize>(r)]) *
+                          hx[as<usize>(rx - kx)];
+                }
+                for (i32 ky = 1; ky <= ry; ++ky) {
+                    const i32 rm = max(r - ky, 0);
+                    const i32 rp = min(r + ky, hi - 1);
+                    gy += (ip[as<usize>(p) * hw + as<usize>(c) * H + as<usize>(rm)] -
+                           ip[as<usize>(p) * hw + as<usize>(c) * H + as<usize>(rp)]) *
+                          hy[as<usize>(ry - ky)];
+                }
+                for (i32 kz = 1; kz <= rz; ++kz) {
+                    const i32 pm = max(p - kz, 0);
+                    const i32 pp = min(p + kz, di - 1);
+                    gz += (ip[as<usize>(pm) * hw + as<usize>(c) * H + as<usize>(r)] -
+                           ip[as<usize>(pp) * hw + as<usize>(c) * H + as<usize>(r)]) *
+                          hz[as<usize>(rz - kz)];
+                }
+                const f64 g = keel::sqrt(gx * gx + gy * gy + gz * gz);
+                const usize idx = as<usize>(p) * hw + as<usize>(c) * H + as<usize>(r);
+                gmag[idx] = g;
+                if (g < gmin) gmin = g;
+                if (g > gmax) gmax = g;
+            }
+        }
+    }
+
+    const f64 gabs_min = min(keel::abs(gmin), keel::abs(gmax));
+    const f64 eps_g = keel::nextafter(gabs_min, Limits<f64>::infinity()) - gabs_min;
+    const bool spread_ok = (gmax - gmin) > eps_g;
+    const f64 slope = spread_ok ? (1.0 / (gmax - gmin)) : 0.0;
+    const f64 inv_rolloff = 1.0 / rolloff_factor;
+
+    for (usize i = 0; i < total; ++i) {
+        f64 w = spread_ok ? (slope * (gmag[i] - gmin)) : 0.0;
+        w = keel::pow(w, inv_rolloff);
+        w = (1.0 - w) / (1.0 + w);
+        if (w < weight_cutoff) w = 1e-3;
+        op[i] = w;
+    }
+    return Error::ok();
+}
+
 Error regionfill_2d(MatRef<f64> img, MatRef<u8> mask, MutMatRef<f64> out, Allocator* alloc) {
     const usize height = img.rows();
     const usize width = img.cols();
@@ -565,8 +730,8 @@ Error poly2mask_2d(ArrayRef<f64> vx_in, ArrayRef<f64> vy_in, MutMatRef<u8> out_b
     vx.reserve(nx + 1);
     vy.reserve(nx + 1);
     for (usize i = 0; i < nx; ++i) {
-        vx.push_back(vx_in[i]);
-        vy.push_back(vy_in[i]);
+        vx.push_back(keel::round(5.0 * (vx_in[i] + 0.5)));
+        vy.push_back(keel::round(5.0 * (vy_in[i] + 0.5)));
     }
     if (vx.front() != vx.back() || vy.front() != vy.back()) {
         vx.push_back(vx.front());
@@ -575,10 +740,10 @@ Error poly2mask_2d(ArrayRef<f64> vx_in, ArrayRef<f64> vy_in, MutMatRef<u8> out_b
     const usize nv = vx.size();
 
     for (usize c = 0; c < width; ++c) {
-        const f64 cx = as<f64>(c);
+        const f64 cx = 5.0 * as<f64>(c) + 2.5;
         const usize col_off = c * height;
         for (usize r = 0; r < height; ++r) {
-            const f64 cy = as<f64>(r);
+            const f64 cy = 5.0 * as<f64>(r) + 2.5;
             i32 crossings = 0;
             for (usize i = 0; i + 1 < nv; ++i) {
                 const f64 y1 = vy[i];

@@ -17,6 +17,139 @@ namespace {
 constexpr f64 kXyzXn = 0.95047;
 constexpr f64 kXyzYn = 1.00000;
 constexpr f64 kXyzZn = 1.08883;
+constexpr f64 kXyzD50[3] = {0.9641986557609, 1.00000, 0.82511648322104};
+
+constexpr f64 kMsRGBD65[9] = {
+    0.41245643908969221, 0.35757607764390897, 0.18043748326639891,
+    0.21267285140562253, 0.71515215528781795, 0.072174993306559562,
+    0.0193338955823293,  0.11919202588130297, 0.95030407853636767,
+};
+
+constexpr f64 kMAdobeD65[9] = {
+    0.57673088719814769, 0.185553950711214,   0.1881851620906384,
+    0.29737686371154487, 0.62734907145219976, 0.075274064836255358,
+    0.027034260337413143, 0.070687219318557787, 0.99110852034402896,
+};
+
+constexpr f64 kMProPhotoD50[9] = {
+    0.79766199684814554, 0.13518847340722132, 0.031348185505533206,
+    0.28803704023798843, 0.71187302152828069, 8.9938233730831922e-05,
+    0.0,                 0.0,                 0.82511648322103992,
+};
+
+constexpr f64 kMBradford[9] = {
+     0.8951,  0.2664, -0.1614,
+    -0.7502,  1.7135,  0.0367,
+     0.0389, -0.0685,  1.0296,
+};
+
+void mat3_mul_vec3_c(const f64 m[9], const f64 v[3], f64 out[3]) noexcept {
+    out[0] = m[0] * v[0] + m[1] * v[1] + m[2] * v[2];
+    out[1] = m[3] * v[0] + m[4] * v[1] + m[5] * v[2];
+    out[2] = m[6] * v[0] + m[7] * v[1] + m[8] * v[2];
+}
+
+void mat3_inv_c(const f64 m[9], f64 inv[9]) noexcept {
+    const f64 ca = m[4] * m[8] - m[5] * m[7];
+    const f64 cb = -(m[3] * m[8] - m[5] * m[6]);
+    const f64 cc = m[3] * m[7] - m[4] * m[6];
+    const f64 inv_det = 1.0 / (m[0] * ca + m[1] * cb + m[2] * cc);
+    inv[0] = ca * inv_det;
+    inv[1] = -(m[1] * m[8] - m[2] * m[7]) * inv_det;
+    inv[2] = (m[1] * m[5] - m[2] * m[4]) * inv_det;
+    inv[3] = cb * inv_det;
+    inv[4] = (m[0] * m[8] - m[2] * m[6]) * inv_det;
+    inv[5] = -(m[0] * m[5] - m[2] * m[3]) * inv_det;
+    inv[6] = cc * inv_det;
+    inv[7] = -(m[0] * m[7] - m[1] * m[6]) * inv_det;
+    inv[8] = (m[0] * m[4] - m[1] * m[3]) * inv_det;
+}
+
+void mat3_mul_c(const f64 a[9], const f64 b[9], f64 out[9]) noexcept {
+    for (i32 i = 0; i < 3; ++i) {
+        for (i32 j = 0; j < 3; ++j) {
+            f64 s = 0.0;
+            for (i32 k = 0; k < 3; ++k) s += a[3 * i + k] * b[3 * k + j];
+            out[3 * i + j] = s;
+        }
+    }
+}
+
+void build_cs_matrix(RgbColorSpace cs, const f64 wp[3], bool forward, f64 out[9]) noexcept {
+    const f64* base = kMsRGBD65;
+    const f64 native_d65[3] = {kXyzXn, kXyzYn, kXyzZn};
+    const f64* native_wp = native_d65;
+    if (cs == RgbColorSpace::AdobeRgb1998) {
+        base = kMAdobeD65;
+    } else if (cs == RgbColorSpace::ProPhotoRgb) {
+        base = kMProPhotoD50;
+        native_wp = kXyzD50;
+    }
+
+    f64 fwd[9]{};
+    const bool same_wp = (keel::abs(wp[0] - native_wp[0]) < 1e-12 &&
+                          keel::abs(wp[1] - native_wp[1]) < 1e-12 &&
+                          keel::abs(wp[2] - native_wp[2]) < 1e-12);
+    if (same_wp) {
+        for (i32 i = 0; i < 9; ++i) fwd[i] = base[i];
+    } else {
+        f64 lms_src[3]{}, lms_dst[3]{}, m_inv[9]{}, tmp[9]{}, adapt[9]{};
+        mat3_mul_vec3_c(kMBradford, native_wp, lms_src);
+        mat3_mul_vec3_c(kMBradford, wp, lms_dst);
+        const f64 d[9] = {
+            lms_dst[0] / lms_src[0], 0.0, 0.0,
+            0.0, lms_dst[1] / lms_src[1], 0.0,
+            0.0, 0.0, lms_dst[2] / lms_src[2],
+        };
+        mat3_inv_c(kMBradford, m_inv);
+        mat3_mul_c(d, kMBradford, tmp);
+        mat3_mul_c(m_inv, tmp, adapt);
+        mat3_mul_c(adapt, base, fwd);
+    }
+    if (forward) {
+        for (i32 i = 0; i < 9; ++i) out[i] = fwd[i];
+    } else {
+        mat3_inv_c(fwd, out);
+    }
+}
+
+[[nodiscard]] f64 gamma_decode_cs(f64 c, RgbColorSpace cs) noexcept {
+    switch (cs) {
+    case RgbColorSpace::Srgb:
+        return (c >= 0.0) ? ((c <= 0.04045) ? (c / 12.92) : keel::pow((c + 0.055) / 1.055, 2.4))
+                          : -((-c <= 0.04045) ? (-c / 12.92) : keel::pow((-c + 0.055) / 1.055, 2.4));
+    case RgbColorSpace::AdobeRgb1998:
+        return (c >= 0.0) ? keel::pow(c, 2.19921875) : -keel::pow(-c, 2.19921875);
+    case RgbColorSpace::ProPhotoRgb: {
+        const f64 ac = keel::abs(c);
+        const f64 y = (ac < 16.0 / 512.0) ? (ac / 16.0) : keel::pow(ac, 1.8);
+        return (c >= 0.0) ? y : -y;
+    }
+    case RgbColorSpace::LinearRgb:
+        return c;
+    }
+    return c;
+}
+
+[[nodiscard]] f64 gamma_encode_cs(f64 c, RgbColorSpace cs) noexcept {
+    const f64 ac = keel::abs(c);
+    f64 y = ac;
+    switch (cs) {
+    case RgbColorSpace::Srgb:
+        y = (ac <= 0.0031308) ? (12.92 * ac) : (1.055 * keel::pow(ac, 1.0 / 2.4) - 0.055);
+        break;
+    case RgbColorSpace::AdobeRgb1998:
+        y = keel::pow(ac, 1.0 / 2.19921875);
+        break;
+    case RgbColorSpace::ProPhotoRgb:
+        y = (ac < 1.0 / 512.0) ? (16.0 * ac) : keel::pow(ac, 1.0 / 1.8);
+        break;
+    case RgbColorSpace::LinearRgb:
+        y = ac;
+        break;
+    }
+    return (c >= 0.0) ? y : -y;
+}
 
 [[nodiscard]] f64 f_lab(f64 t) noexcept {
     constexpr f64 delta = 6.0 / 29.0;
@@ -163,16 +296,18 @@ Color3 rgb_to_xyz(f64 r, f64 g, f64 b) noexcept {
     const f64 rl = srgb_to_linear(r);
     const f64 gl = srgb_to_linear(g);
     const f64 bl = srgb_to_linear(b);
-    const f64 x = 0.4124564 * rl + 0.3575761 * gl + 0.1804375 * bl;
-    const f64 y = 0.2126729 * rl + 0.7151522 * gl + 0.0721750 * bl;
-    const f64 z = 0.0193339 * rl + 0.1191920 * gl + 0.9503041 * bl;
+    const f64 x = kMsRGBD65[0] * rl + kMsRGBD65[1] * gl + kMsRGBD65[2] * bl;
+    const f64 y = kMsRGBD65[3] * rl + kMsRGBD65[4] * gl + kMsRGBD65[5] * bl;
+    const f64 z = kMsRGBD65[6] * rl + kMsRGBD65[7] * gl + kMsRGBD65[8] * bl;
     return Color3{x, y, z};
 }
 
 Color3 xyz_to_rgb(f64 x, f64 y, f64 z) noexcept {
-    const f64 rl = 3.2404542 * x - 1.5371385 * y - 0.4985314 * z;
-    const f64 gl = -0.9692660 * x + 1.8760108 * y + 0.0415560 * z;
-    const f64 bl = 0.0556434 * x - 0.2040259 * y + 1.0572252 * z;
+    f64 inv[9]{};
+    mat3_inv_c(kMsRGBD65, inv);
+    const f64 rl = inv[0] * x + inv[1] * y + inv[2] * z;
+    const f64 gl = inv[3] * x + inv[4] * y + inv[5] * z;
+    const f64 bl = inv[6] * x + inv[7] * y + inv[8] * z;
     return Color3{signed_srgb_encode(rl), signed_srgb_encode(gl), signed_srgb_encode(bl)};
 }
 
@@ -315,6 +450,446 @@ Error rgb_to_lab_planar(ArrayRef<f64> r, ArrayRef<f64> g, ArrayRef<f64> b, MutAr
 Error lab_to_rgb_planar(ArrayRef<f64> l, ArrayRef<f64> a, ArrayRef<f64> in_b,
                         MutArrayRef<f64> r, MutArrayRef<f64> g, MutArrayRef<f64> b) noexcept {
     return apply_planar3(l, a, in_b, r, g, b, lab_to_rgb);
+}
+
+Error rgb_to_xyz_planar_ex(ArrayRef<f64> r, ArrayRef<f64> g, ArrayRef<f64> b, RgbColorSpace cs,
+                           const f64 wp[3], MutArrayRef<f64> out_x, MutArrayRef<f64> out_y,
+                           MutArrayRef<f64> out_z) noexcept {
+    const usize n = r.size();
+    if (g.size() != n || b.size() != n || out_x.size() < n || out_y.size() < n || out_z.size() < n ||
+        !(wp[0] > 0.0 && wp[1] > 0.0 && wp[2] > 0.0)) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    f64 m[9]{};
+    build_cs_matrix(cs, wp, true, m);
+    for (usize i = 0; i < n; ++i) {
+        const f64 rl = gamma_decode_cs(r[i], cs);
+        const f64 gl = gamma_decode_cs(g[i], cs);
+        const f64 bl = gamma_decode_cs(b[i], cs);
+        out_x[i] = m[0] * rl + m[1] * gl + m[2] * bl;
+        out_y[i] = m[3] * rl + m[4] * gl + m[5] * bl;
+        out_z[i] = m[6] * rl + m[7] * gl + m[8] * bl;
+    }
+    return Error::ok();
+}
+
+Error xyz_to_rgb_planar_ex(ArrayRef<f64> x, ArrayRef<f64> y, ArrayRef<f64> z, RgbColorSpace cs,
+                           const f64 wp[3], MutArrayRef<f64> out_r, MutArrayRef<f64> out_g,
+                           MutArrayRef<f64> out_b) noexcept {
+    const usize n = x.size();
+    if (y.size() != n || z.size() != n || out_r.size() < n || out_g.size() < n || out_b.size() < n ||
+        !(wp[0] > 0.0 && wp[1] > 0.0 && wp[2] > 0.0)) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    f64 m[9]{};
+    build_cs_matrix(cs, wp, false, m);
+    for (usize i = 0; i < n; ++i) {
+        const f64 rl = m[0] * x[i] + m[1] * y[i] + m[2] * z[i];
+        const f64 gl = m[3] * x[i] + m[4] * y[i] + m[5] * z[i];
+        const f64 bl = m[6] * x[i] + m[7] * y[i] + m[8] * z[i];
+        out_r[i] = gamma_encode_cs(rl, cs);
+        out_g[i] = gamma_encode_cs(gl, cs);
+        out_b[i] = gamma_encode_cs(bl, cs);
+    }
+    return Error::ok();
+}
+
+Error xyz_to_lab_planar_ex(ArrayRef<f64> x, ArrayRef<f64> y, ArrayRef<f64> z, const f64 wp[3],
+                           MutArrayRef<f64> out_l, MutArrayRef<f64> out_a,
+                           MutArrayRef<f64> out_b) noexcept {
+    const usize n = x.size();
+    if (y.size() != n || z.size() != n || out_l.size() < n || out_a.size() < n || out_b.size() < n ||
+        !(wp[0] > 0.0 && wp[1] > 0.0 && wp[2] > 0.0)) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    for (usize i = 0; i < n; ++i) {
+        const f64 fx = f_lab(x[i] / wp[0]);
+        const f64 fy = f_lab(y[i] / wp[1]);
+        const f64 fz = f_lab(z[i] / wp[2]);
+        out_l[i] = 116.0 * fy - 16.0;
+        out_a[i] = 500.0 * (fx - fy);
+        out_b[i] = 200.0 * (fy - fz);
+    }
+    return Error::ok();
+}
+
+Error lab_to_xyz_planar_ex(ArrayRef<f64> l, ArrayRef<f64> a, ArrayRef<f64> b, const f64 wp[3],
+                           MutArrayRef<f64> out_x, MutArrayRef<f64> out_y,
+                           MutArrayRef<f64> out_z) noexcept {
+    const usize n = l.size();
+    if (a.size() != n || b.size() != n || out_x.size() < n || out_y.size() < n || out_z.size() < n ||
+        !(wp[0] > 0.0 && wp[1] > 0.0 && wp[2] > 0.0)) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    for (usize i = 0; i < n; ++i) {
+        const f64 fy = (l[i] + 16.0) / 116.0;
+        const f64 fx = fy + a[i] / 500.0;
+        const f64 fz = fy - b[i] / 200.0;
+        out_x[i] = wp[0] * finv_lab(fx);
+        out_y[i] = wp[1] * finv_lab(fy);
+        out_z[i] = wp[2] * finv_lab(fz);
+    }
+    return Error::ok();
+}
+
+Error rgb_to_lab_planar_ex(ArrayRef<f64> r, ArrayRef<f64> g, ArrayRef<f64> b, RgbColorSpace cs,
+                           const f64 wp[3], MutArrayRef<f64> out_l, MutArrayRef<f64> out_a,
+                           MutArrayRef<f64> out_b) noexcept {
+    KEEL_TRY(rgb_to_xyz_planar_ex(r, g, b, cs, wp, out_l, out_a, out_b));
+    return xyz_to_lab_planar_ex(out_l, out_a, out_b, wp, out_l, out_a, out_b);
+}
+
+Error lab_to_rgb_planar_ex(ArrayRef<f64> l, ArrayRef<f64> a, ArrayRef<f64> b, RgbColorSpace cs,
+                           const f64 wp[3], MutArrayRef<f64> out_r, MutArrayRef<f64> out_g,
+                           MutArrayRef<f64> out_b) noexcept {
+    KEEL_TRY(lab_to_xyz_planar_ex(l, a, b, wp, out_r, out_g, out_b));
+    return xyz_to_rgb_planar_ex(out_r, out_g, out_b, cs, wp, out_r, out_g, out_b);
+}
+
+Error rgb_to_lin_planar_ex(ArrayRef<f64> in, RgbColorSpace cs, MutArrayRef<f64> out) noexcept {
+    const usize n = in.size();
+    if (out.size() < n) return ErrorCode::InvalidArgument;
+    for (usize i = 0; i < n; ++i) out[i] = gamma_decode_cs(in[i], cs);
+    return Error::ok();
+}
+
+Error lin_to_rgb_planar_ex(ArrayRef<f64> in, RgbColorSpace cs, MutArrayRef<f64> out) noexcept {
+    const usize n = in.size();
+    if (out.size() < n) return ErrorCode::InvalidArgument;
+    for (usize i = 0; i < n; ++i) out[i] = gamma_encode_cs(in[i], cs);
+    return Error::ok();
+}
+
+namespace {
+
+Error build_inv_cmap_5bit(ArrayRef<f64> map_r, ArrayRef<f64> map_g, ArrayRef<f64> map_b,
+                          MutArrayRef<u32> lut) noexcept {
+    const usize k = map_r.size();
+    if (k == 0u || map_g.size() != k || map_b.size() != k || lut.size() < 32u * 32u * 32u) {
+        return ErrorCode::InvalidArgument;
+    }
+    for (usize br = 0u; br < 32u; ++br) {
+        const f64 rf = as<f64>(br + 1u) / 32.0;
+        for (usize bg = 0u; bg < 32u; ++bg) {
+            const f64 gf = as<f64>(bg + 1u) / 32.0;
+            for (usize bb = 0u; bb < 32u; ++bb) {
+                const f64 bf = as<f64>(bb + 1u) / 32.0;
+                f64 best_d = Limits<f64>::kMax;
+                u32 best_i = 0u;
+                for (usize i = 0u; i < k; ++i) {
+                    const f64 dr = rf - map_r[i];
+                    const f64 dg = gf - map_g[i];
+                    const f64 db = bf - map_b[i];
+                    const f64 d = dr * dr + dg * dg + db * db;
+                    if (d < best_d) {
+                        best_d = d;
+                        best_i = as<u32>(i);
+                    }
+                }
+                lut[(br * 32u + bg) * 32u + bb] = best_i;
+            }
+        }
+    }
+    return Error::ok();
+}
+
+} // namespace
+
+Error rgb2ind_map(ArrayRef<f64> r, ArrayRef<f64> g, ArrayRef<f64> b, usize height, usize width,
+                  ArrayRef<f64> map_r, ArrayRef<f64> map_g, ArrayRef<f64> map_b, bool dither,
+                  MutArrayRef<u32> out_idx, Allocator* alloc) {
+    const usize n = height * width;
+    if (r.size() != n || g.size() != n || b.size() != n || out_idx.size() < n || map_r.empty()) {
+        return ErrorCode::InvalidArgument;
+    }
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Allocator* sa = scratch.allocator();
+    Array<u32> lut(32u * 32u * 32u, 0u, sa);
+    KEEL_TRY(build_inv_cmap_5bit(map_r, map_g, map_b, lut.as_mut_ref()));
+
+    if (!dither) {
+        for (usize i = 0u; i < n; ++i) {
+            const u32 r8 = as<u32>(keel::clamp(keel::round(r[i] * 255.0), 0.0, 255.0));
+            const u32 g8 = as<u32>(keel::clamp(keel::round(g[i] * 255.0), 0.0, 255.0));
+            const u32 b8 = as<u32>(keel::clamp(keel::round(b[i] * 255.0), 0.0, 255.0));
+            out_idx[i] = lut[((r8 >> 3) * 32u + (g8 >> 3)) * 32u + (b8 >> 3)];
+        }
+        return Error::ok();
+    }
+
+    Array<f64> br(n, 0.0, sa), bg(n, 0.0, sa), bb(n, 0.0, sa);
+    for (usize i = 0u; i < n; ++i) {
+        br[i] = r[i] * 255.0;
+        bg[i] = g[i] * 255.0;
+        bb[i] = b[i] * 255.0;
+    }
+    auto add_err = [&](isize rr, isize cc, f64 w, f64 er, f64 eg, f64 eb) noexcept {
+        if (rr < 0 || rr >= as<isize>(height) || cc < 0 || cc >= as<isize>(width)) return;
+        const usize idx = as<usize>(cc) * height + as<usize>(rr);
+        br[idx] += w * er;
+        bg[idx] += w * eg;
+        bb[idx] += w * eb;
+    };
+    for (usize c = 0u; c < width; ++c) {
+        for (usize row = 0u; row < height; ++row) {
+            const usize idx = c * height + row;
+            const i32 r8 = as<i32>(keel::clamp(keel::round(br[idx]), 0.0, 255.0));
+            const i32 g8 = as<i32>(keel::clamp(keel::round(bg[idx]), 0.0, 255.0));
+            const i32 b8 = as<i32>(keel::clamp(keel::round(bb[idx]), 0.0, 255.0));
+            const u32 ci = lut[(as<usize>(r8 >> 3) * 32u + as<usize>(g8 >> 3)) * 32u + as<usize>(b8 >> 3)];
+            out_idx[idx] = ci;
+            const f64 er = as<f64>(r8) - keel::round(map_r[ci] * 255.0);
+            const f64 eg = as<f64>(g8) - keel::round(map_g[ci] * 255.0);
+            const f64 eb = as<f64>(b8) - keel::round(map_b[ci] * 255.0);
+            const isize ir = as<isize>(row), ic = as<isize>(c);
+            add_err(ir + 1, ic, 7.0 / 16.0, er, eg, eb);
+            add_err(ir - 1, ic + 1, 3.0 / 16.0, er, eg, eb);
+            add_err(ir, ic + 1, 5.0 / 16.0, er, eg, eb);
+            add_err(ir + 1, ic + 1, 1.0 / 16.0, er, eg, eb);
+        }
+    }
+    return Error::ok();
+}
+
+Result<usize> rgb2ind_uniform_tol(ArrayRef<f64> r, ArrayRef<f64> g, ArrayRef<f64> b,
+                                  usize height, usize width, f64 tol, bool dither,
+                                  MutArrayRef<u32> out_idx, Array<f64>& out_map,
+                                  Allocator* alloc) {
+    const usize n = height * width;
+    if (r.size() != n || g.size() != n || b.size() != n || out_idx.size() < n ||
+        !keel::is_finite(tol) || !(tol > 0.0) || tol > 1.0) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize levels = as<usize>(keel::floor(1.0 / tol)) + 1u;
+    if (levels > 40u || levels * levels * levels > 65536u) return ErrorCode::OutOfRange;
+
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Allocator* sa = scratch.allocator();
+    const usize total_grid = levels * levels * levels;
+    if (dither) {
+        Array<f64> full_r(total_grid, 0.0, sa), full_g(total_grid, 0.0, sa), full_b(total_grid, 0.0, sa);
+        const f64 inv = (levels > 1u) ? (1.0 / as<f64>(levels - 1u)) : 0.0;
+        for (usize ib = 0u; ib < levels; ++ib) {
+            for (usize ig = 0u; ig < levels; ++ig) {
+                for (usize ir = 0u; ir < levels; ++ir) {
+                    const usize gi = ir + levels * (ig + levels * ib);
+                    full_r[gi] = as<f64>(ir) * inv;
+                    full_g[gi] = as<f64>(ig) * inv;
+                    full_b[gi] = as<f64>(ib) * inv;
+                }
+            }
+        }
+        KEEL_TRY(rgb2ind_map(r, g, b, height, width, full_r.as_ref(), full_g.as_ref(),
+                             full_b.as_ref(), true, out_idx, alloc));
+    } else {
+        const f64 scale = as<f64>(levels - 1u);
+        for (usize i = 0u; i < n; ++i) {
+            const usize ir = as<usize>(keel::clamp(keel::round(r[i] * scale), 0.0, scale));
+            const usize ig = as<usize>(keel::clamp(keel::round(g[i] * scale), 0.0, scale));
+            const usize ib = as<usize>(keel::clamp(keel::round(b[i] * scale), 0.0, scale));
+            out_idx[i] = as<u32>(ir + levels * (ig + levels * ib));
+        }
+    }
+
+    Array<u8> used(total_grid, 0u, sa);
+    for (usize i = 0u; i < n; ++i) used[out_idx[i]] = 1u;
+    Array<u32> remap(total_grid, 0u, sa);
+    usize k_used = 0u;
+    for (usize gidx = 0u; gidx < total_grid; ++gidx) {
+        if (used[gidx] != 0u) remap[gidx] = as<u32>(k_used++);
+    }
+    out_map.resize(k_used * 3u, 0.0);
+    const f64 inv = (levels > 1u) ? (1.0 / as<f64>(levels - 1u)) : 0.0;
+    for (usize gidx = 0u; gidx < total_grid; ++gidx) {
+        if (used[gidx] == 0u) continue;
+        const usize row = remap[gidx];
+        const usize ir = gidx % levels;
+        const usize ig = (gidx / levels) % levels;
+        const usize ib = gidx / (levels * levels);
+        out_map[0u * k_used + row] = as<f64>(ir) * inv;
+        out_map[1u * k_used + row] = as<f64>(ig) * inv;
+        out_map[2u * k_used + row] = as<f64>(ib) * inv;
+    }
+    for (usize i = 0u; i < n; ++i) out_idx[i] = remap[out_idx[i]];
+    return k_used;
+}
+
+Result<usize> rgb2ind_minvar_quant(ArrayRef<f64> r, ArrayRef<f64> g, ArrayRef<f64> b,
+                                   usize height, usize width, usize max_colors, bool dither,
+                                   MutArrayRef<u32> out_idx, Array<f64>& out_map,
+                                   Allocator* alloc) {
+    const usize n = height * width;
+    if (r.size() != n || g.size() != n || b.size() != n || out_idx.size() < n ||
+        max_colors == 0u || max_colors > 65536u) {
+        return ErrorCode::InvalidArgument;
+    }
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Allocator* sa = scratch.allocator();
+
+    constexpr usize S = 33u;
+    constexpr usize S3 = S * S * S;
+    auto qidx = [](usize ir, usize ig, usize ib) noexcept -> usize {
+        return (ir * S + ig) * S + ib;
+    };
+    Array<f64> wt(S3, 0.0, sa), mr(S3, 0.0, sa), mg(S3, 0.0, sa), mb(S3, 0.0, sa), m2(S3, 0.0, sa);
+    for (usize i = 0u; i < n; ++i) {
+        const f64 r8 = keel::clamp(keel::round(r[i] * 255.0), 0.0, 255.0);
+        const f64 g8 = keel::clamp(keel::round(g[i] * 255.0), 0.0, 255.0);
+        const f64 b8 = keel::clamp(keel::round(b[i] * 255.0), 0.0, 255.0);
+        const usize ir = as<usize>(r8) / 8u + 1u;
+        const usize ig = as<usize>(g8) / 8u + 1u;
+        const usize ib = as<usize>(b8) / 8u + 1u;
+        const usize idx = qidx(ir, ig, ib);
+        wt[idx] += 1.0;
+        mr[idx] += r8;
+        mg[idx] += g8;
+        mb[idx] += b8;
+        m2[idx] += r8 * r8 + g8 * g8 + b8 * b8;
+    }
+    for (usize ir = 1u; ir < S; ++ir) {
+        Array<f64> area_wt(S, 0.0, sa), area_r(S, 0.0, sa), area_g(S, 0.0, sa),
+                   area_b(S, 0.0, sa), area_2(S, 0.0, sa);
+        for (usize ig = 1u; ig < S; ++ig) {
+            f64 lw = 0.0, lr = 0.0, lg = 0.0, lb = 0.0, l2 = 0.0;
+            for (usize ib = 1u; ib < S; ++ib) {
+                const usize cur = qidx(ir, ig, ib);
+                const usize prv = qidx(ir - 1u, ig, ib);
+                lw += wt[cur]; lr += mr[cur]; lg += mg[cur]; lb += mb[cur]; l2 += m2[cur];
+                area_wt[ib] += lw; area_r[ib] += lr; area_g[ib] += lg; area_b[ib] += lb; area_2[ib] += l2;
+                wt[cur] = wt[prv] + area_wt[ib];
+                mr[cur] = mr[prv] + area_r[ib];
+                mg[cur] = mg[prv] + area_g[ib];
+                mb[cur] = mb[prv] + area_b[ib];
+                m2[cur] = m2[prv] + area_2[ib];
+            }
+        }
+    }
+
+    struct Box { i32 r0, r1, g0, g1, b0, b1; f64 vol; };
+    auto vol = [&](const Box& bx, const Array<f64>& m) noexcept -> f64 {
+        return m[qidx(bx.r1, bx.g1, bx.b1)] - m[qidx(bx.r1, bx.g1, bx.b0)]
+             - m[qidx(bx.r1, bx.g0, bx.b1)] + m[qidx(bx.r1, bx.g0, bx.b0)]
+             - m[qidx(bx.r0, bx.g1, bx.b1)] + m[qidx(bx.r0, bx.g1, bx.b0)]
+             + m[qidx(bx.r0, bx.g0, bx.b1)] - m[qidx(bx.r0, bx.g0, bx.b0)];
+    };
+    auto top = [&](const Box& bx, i32 dir, i32 pos, const Array<f64>& m) noexcept -> f64 {
+        if (dir == 0) {
+            return m[qidx(pos, bx.g1, bx.b1)] - m[qidx(pos, bx.g1, bx.b0)]
+                 - m[qidx(pos, bx.g0, bx.b1)] + m[qidx(pos, bx.g0, bx.b0)];
+        }
+        if (dir == 1) {
+            return m[qidx(bx.r1, pos, bx.b1)] - m[qidx(bx.r1, pos, bx.b0)]
+                 - m[qidx(bx.r0, pos, bx.b1)] + m[qidx(bx.r0, pos, bx.b0)];
+        }
+        return m[qidx(bx.r1, bx.g1, pos)] - m[qidx(bx.r1, bx.g0, pos)]
+             - m[qidx(bx.r0, bx.g1, pos)] + m[qidx(bx.r0, bx.g0, pos)];
+    };
+    auto bottom = [&](const Box& bx, i32 dir, const Array<f64>& m) noexcept -> f64 {
+        const i32 lo = (dir == 0) ? bx.r0 : (dir == 1 ? bx.g0 : bx.b0);
+        return -top(bx, dir, lo, m);
+    };
+    auto box_var = [&](const Box& bx) noexcept -> f64 {
+        const f64 w = vol(bx, wt);
+        if (w <= 0.0) return 0.0;
+        const f64 dr = vol(bx, mr), dg = vol(bx, mg), db = vol(bx, mb);
+        return vol(bx, m2) - (dr * dr + dg * dg + db * db) / w;
+    };
+    auto maximize_cut = [&](const Box& bx, i32 dir, i32 lo, i32 hi, const Array<f64>& m_all,
+                            i32& cut) noexcept -> f64 {
+        const f64 br = bottom(bx, dir, mr), bg = bottom(bx, dir, mg), bb = bottom(bx, dir, mb), bw = bottom(bx, dir, wt);
+        const f64 wr = vol(bx, mr), wg = vol(bx, mg), wb = vol(bx, mb), ww = vol(bx, wt);
+        f64 best = 0.0;
+        cut = -1;
+        for (i32 i = lo + 1; i < hi; ++i) {
+            const f64 hr = br + top(bx, dir, i, mr), hg = bg + top(bx, dir, i, mg),
+                      hb = bb + top(bx, dir, i, mb), hw = bw + top(bx, dir, i, wt);
+            if (hw <= 0.0 || (ww - hw) <= 0.0) continue;
+            f64 temp = (hr * hr + hg * hg + hb * hb) / hw;
+            const f64 tr = wr - hr, tg = wg - hg, tb = wb - hb, tw = ww - hw;
+            temp += (tr * tr + tg * tg + tb * tb) / tw;
+            if (temp > best) { best = temp; cut = i; }
+        }
+        keel::unused(m_all);
+        return best;
+    };
+
+    const usize target_k = keel::min(max_colors, usize{65536});
+    Array<Box> boxes(sa);
+    boxes.push_back(Box{0, 32, 0, 32, 0, 32, 0.0});
+    while (boxes.size() < target_k) {
+        usize nxt = 0u;
+        f64 best_v = -1.0;
+        for (usize i = 0u; i < boxes.size(); ++i) {
+            if (boxes[i].r1 - boxes[i].r0 <= 1 && boxes[i].g1 - boxes[i].g0 <= 1 &&
+                boxes[i].b1 - boxes[i].b0 <= 1) continue;
+            if (boxes[i].vol > best_v) { best_v = boxes[i].vol; nxt = i; }
+        }
+        if (best_v <= 0.0 && boxes.size() > 1u) break;
+        Box& s1 = boxes[nxt];
+        i32 c0 = -1, c1 = -1, c2 = -1;
+        const f64 m0 = maximize_cut(s1, 0, s1.r0, s1.r1, wt, c0);
+        const f64 m1 = maximize_cut(s1, 1, s1.g0, s1.g1, wt, c1);
+        const f64 m2v = maximize_cut(s1, 2, s1.b0, s1.b1, wt, c2);
+        i32 dir = 0, cut = c0;
+        if (m0 >= m1 && m0 >= m2v) { dir = 0; cut = c0; }
+        else if (m1 >= m0 && m1 >= m2v) { dir = 1; cut = c1; }
+        else { dir = 2; cut = c2; }
+        if (cut < 0) {
+            s1.vol = 0.0;
+            bool any = false;
+            for (usize i = 0u; i < boxes.size(); ++i) if (boxes[i].vol > 0.0) any = true;
+            if (!any) break;
+            continue;
+        }
+        Box s2 = s1;
+        if (dir == 0) { s1.r1 = cut; s2.r0 = cut; }
+        else if (dir == 1) { s1.g1 = cut; s2.g0 = cut; }
+        else { s1.b1 = cut; s2.b0 = cut; }
+        s1.vol = (s1.r1 > s1.r0 + 1 || s1.g1 > s1.g0 + 1 || s1.b1 > s1.b0 + 1) ? box_var(s1) : 0.0;
+        s2.vol = (s2.r1 > s2.r0 + 1 || s2.g1 > s2.g0 + 1 || s2.b1 > s2.b0 + 1) ? box_var(s2) : 0.0;
+        boxes.push_back(s2);
+    }
+
+    Array<f64> mr_pal(sa), mg_pal(sa), mb_pal(sa);
+    Array<u32> tag;
+    if (!dither) tag = Array<u32>(S3, 0u, sa);
+    for (usize i = 0u; i < boxes.size(); ++i) {
+        const Box& bx = boxes[i];
+        const f64 w = vol(bx, wt);
+        if (w <= 0.0) continue;
+        const u32 pal_idx = as<u32>(mr_pal.size());
+        mr_pal.push_back(keel::floor(vol(bx, mr) / w) / 255.0);
+        mg_pal.push_back(keel::floor(vol(bx, mg) / w) / 255.0);
+        mb_pal.push_back(keel::floor(vol(bx, mb) / w) / 255.0);
+        if (!dither) {
+            for (i32 ir = bx.r0 + 1; ir <= bx.r1; ++ir) {
+                for (i32 ig = bx.g0 + 1; ig <= bx.g1; ++ig) {
+                    for (i32 ib = bx.b0 + 1; ib <= bx.b1; ++ib) {
+                        tag[qidx(as<usize>(ir), as<usize>(ig), as<usize>(ib))] = pal_idx;
+                    }
+                }
+            }
+        }
+    }
+    const usize k_out = mr_pal.size();
+    out_map.resize(k_out * 3u, 0.0);
+    for (usize i = 0u; i < k_out; ++i) {
+        out_map[0u * k_out + i] = mr_pal[i];
+        out_map[1u * k_out + i] = mg_pal[i];
+        out_map[2u * k_out + i] = mb_pal[i];
+    }
+    if (!dither) {
+        for (usize i = 0u; i < n; ++i) {
+            const usize r8 = as<usize>(keel::clamp(keel::round(r[i] * 255.0), 0.0, 255.0));
+            const usize g8 = as<usize>(keel::clamp(keel::round(g[i] * 255.0), 0.0, 255.0));
+            const usize b8 = as<usize>(keel::clamp(keel::round(b[i] * 255.0), 0.0, 255.0));
+            out_idx[i] = tag[qidx((r8 >> 3u) + 1u, (g8 >> 3u) + 1u, (b8 >> 3u) + 1u)];
+        }
+        return k_out;
+    }
+    KEEL_TRY(rgb2ind_map(r, g, b, height, width, mr_pal.as_ref(), mg_pal.as_ref(),
+                         mb_pal.as_ref(), true, out_idx, alloc));
+    return k_out;
 }
 
 namespace {

@@ -303,7 +303,7 @@ void mat2gray_f64(ArrayRef<f64> src, f64 lo, f64 hi, MutArrayRef<f64> dst) noexc
         }
     }
     if (lo == hi) {
-        keel::fill(dst.data(), dst.data() + n, 0.0);
+        keel::fill(dst.data(), dst.data() + n, 1.0);
         return;
     }
     const f64 inv = 1.0 / (hi - lo);
@@ -669,6 +669,16 @@ void palette_interleaved_to_colmajor(ArrayRef<u16> pal_rgb, usize K, f64 scale,
     }
 }
 
+void colmajor_palette_to_interleaved_u16(ArrayRef<f64> cmap_colmajor, usize K, f64 scale,
+                                         MutArrayRef<u16> out_pal_rgb) noexcept {
+    for (usize k = 0u; k < K; ++k) {
+        for (usize ch = 0u; ch < 3u; ++ch) {
+            const f64 v = keel::clamp(cmap_colmajor[ch * K + k], 0.0, 1.0);
+            out_pal_rgb[3u * k + ch] = as<u16>(keel::round_i64(v * scale));
+        }
+    }
+}
+
 void planar_f64_to_interleaved_u8_clamp(ArrayRef<f64> src_planar, usize H, usize W, usize C,
                                         MutArrayRef<u8> dst_interleaved) noexcept {
     const usize plane = H * W;
@@ -681,6 +691,53 @@ void planar_f64_to_interleaved_u8_clamp(ArrayRef<f64> src_planar, usize H, usize
             }
         }
     }
+}
+
+void indexed_u8_to_float(ArrayRef<u8> in, MutArrayRef<f64> out) noexcept {
+    const usize n = in.size();
+    for (usize i = 0u; i < n; ++i) out[i] = as<f64>(in[i]) + 1.0;
+}
+
+void indexed_u16_to_float(ArrayRef<u16> in, MutArrayRef<f64> out) noexcept {
+    const usize n = in.size();
+    for (usize i = 0u; i < n; ++i) out[i] = as<f64>(in[i]) + 1.0;
+}
+
+Error indexed_float_to_u8(ArrayRef<f64> in, MutArrayRef<u8> out) noexcept {
+    const usize n = in.size();
+    if (out.size() < n) return ErrorCode::InvalidArgument;
+    for (usize i = 0u; i < n; ++i) {
+        const f64 v = in[i];
+        if (!keel::is_finite(v) || v < 1.0) return ErrorCode::OutOfRange;
+        out[i] = as<u8>(keel::clamp(keel::round(v - 1.0), 0.0, 255.0));
+    }
+    return Error::ok();
+}
+
+Error indexed_float_to_u16(ArrayRef<f64> in, MutArrayRef<u16> out) noexcept {
+    const usize n = in.size();
+    if (out.size() < n) return ErrorCode::InvalidArgument;
+    for (usize i = 0u; i < n; ++i) {
+        const f64 v = in[i];
+        if (!keel::is_finite(v) || v < 1.0) return ErrorCode::OutOfRange;
+        out[i] = as<u16>(keel::clamp(keel::round(v - 1.0), 0.0, 65535.0));
+    }
+    return Error::ok();
+}
+
+Error indexed_u16_to_u8(ArrayRef<u16> in, MutArrayRef<u8> out) noexcept {
+    const usize n = in.size();
+    if (out.size() < n) return ErrorCode::InvalidArgument;
+    for (usize i = 0u; i < n; ++i) {
+        if (in[i] > u16{255}) return ErrorCode::OutOfRange;
+        out[i] = as<u8>(in[i]);
+    }
+    return Error::ok();
+}
+
+void indexed_u8_to_u16(ArrayRef<u8> in, MutArrayRef<u16> out) noexcept {
+    const usize n = in.size();
+    for (usize i = 0u; i < n; ++i) out[i] = as<u16>(in[i]);
 }
 
 } // namespace stem::image

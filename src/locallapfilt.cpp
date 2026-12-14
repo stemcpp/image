@@ -10,17 +10,11 @@ namespace stem::image {
 
 namespace {
 
-constexpr f32 kK0 = 1.0f / 16.0f;
-constexpr f32 kK1 = 4.0f / 16.0f;
-constexpr f32 kK2 = 6.0f / 16.0f;
-constexpr f32 kK3 = 4.0f / 16.0f;
-constexpr f32 kK4 = 1.0f / 16.0f;
-
-constexpr f32 kU0 = 2.0f / 16.0f;
-constexpr f32 kU1 = 8.0f / 16.0f;
-constexpr f32 kU2 = 12.0f / 16.0f;
-constexpr f32 kU3 = 8.0f / 16.0f;
-constexpr f32 kU4 = 2.0f / 16.0f;
+constexpr f32 kK0 = 0.05f;
+constexpr f32 kK1 = 0.25f;
+constexpr f32 kK2 = 0.40f;
+constexpr f32 kK3 = 0.25f;
+constexpr f32 kK4 = 0.05f;
 
 struct Plane {
     usize h = 0u;
@@ -83,40 +77,45 @@ Plane pyr_downsample(const Plane& p, Allocator* alloc) {
 }
 
 Plane pyr_upsample(const Plane& p, usize h_target, usize w_target, Allocator* alloc) {
-    if (h_target == 0u || w_target == 0u) return Plane(0u, 0u, alloc);
+    if (h_target == 0u || w_target == 0u || p.h == 0u || p.w == 0u) return Plane(0u, 0u, alloc);
 
-    Plane up(h_target, w_target, alloc);
+    constexpr f32 kE0 = 2.0f * kK0;
+    constexpr f32 kE1 = 2.0f * kK2;
+    constexpr f32 kE2 = 2.0f * kK4;
+    constexpr f32 kO0 = 2.0f * kK1;
+    constexpr f32 kO1 = 2.0f * kK3;
+
+    Plane tmp(h_target, p.w, alloc);
     for (usize c = 0; c < p.w; ++c) {
-        const usize cu = 2u * c;
-        if (cu >= w_target) break;
-        for (usize r = 0; r < p.h; ++r) {
-            const usize ru = 2u * r;
-            if (ru >= h_target) break;
-            up.at(ru, cu) = p.at(r, c);
-        }
-    }
-
-    Plane tmp(h_target, w_target, alloc);
-    for (usize c = 0; c < w_target; ++c) {
         for (usize r = 0; r < h_target; ++r) {
-            const i64 ri = as<i64>(r);
-            tmp.at(r, c) = kU0 * up.at(reflect_idx(ri - 2, h_target), c) +
-                           kU1 * up.at(reflect_idx(ri - 1, h_target), c) + kU2 * up.at(r, c) +
-                           kU3 * up.at(reflect_idx(ri + 1, h_target), c) +
-                           kU4 * up.at(reflect_idx(ri + 2, h_target), c);
+            const i64 k = as<i64>(r / 2u);
+            if ((r & 1u) == 0u) {
+                tmp.at(r, c) = kE0 * p.at(reflect_idx(k - 1, p.h), c) +
+                               kE1 * p.at(reflect_idx(k, p.h), c) +
+                               kE2 * p.at(reflect_idx(k + 1, p.h), c);
+            } else {
+                tmp.at(r, c) = kO0 * p.at(reflect_idx(k, p.h), c) +
+                               kO1 * p.at(reflect_idx(k + 1, p.h), c);
+            }
         }
     }
 
     Plane out(h_target, w_target, alloc);
     for (usize c = 0; c < w_target; ++c) {
-        const i64 ci = as<i64>(c);
-        const usize cm2 = reflect_idx(ci - 2, w_target);
-        const usize cm1 = reflect_idx(ci - 1, w_target);
-        const usize cp1 = reflect_idx(ci + 1, w_target);
-        const usize cp2 = reflect_idx(ci + 2, w_target);
-        for (usize r = 0; r < h_target; ++r) {
-            out.at(r, c) = kU0 * tmp.at(r, cm2) + kU1 * tmp.at(r, cm1) + kU2 * tmp.at(r, c) +
-                           kU3 * tmp.at(r, cp1) + kU4 * tmp.at(r, cp2);
+        const i64 k = as<i64>(c / 2u);
+        if ((c & 1u) == 0u) {
+            const usize cm1 = reflect_idx(k - 1, p.w);
+            const usize c0  = reflect_idx(k, p.w);
+            const usize cp1 = reflect_idx(k + 1, p.w);
+            for (usize r = 0; r < h_target; ++r) {
+                out.at(r, c) = kE0 * tmp.at(r, cm1) + kE1 * tmp.at(r, c0) + kE2 * tmp.at(r, cp1);
+            }
+        } else {
+            const usize c0  = reflect_idx(k, p.w);
+            const usize cp1 = reflect_idx(k + 1, p.w);
+            for (usize r = 0; r < h_target; ++r) {
+                out.at(r, c) = kO0 * tmp.at(r, c0) + kO1 * tmp.at(r, cp1);
+            }
         }
     }
     return out;
@@ -134,7 +133,15 @@ Plane remap_plane(const Plane& in, f32 g, f32 sigma, f32 alpha, f32 beta, Alloca
         if (sigma == 0.0f) {
             nd = sgn * beta * ad;
         } else if (ad <= sigma) {
-            nd = sgn * sigma * as<f32>(keel::pow(as<f64>(ad * inv_sigma), as<f64>(alpha)));
+            const f32 fd = sgn * sigma * as<f32>(keel::pow(as<f64>(ad * inv_sigma), as<f64>(alpha)));
+            if (alpha < 1.0f) {
+                const f32 t = keel::clamp((ad - 0.01f) / 0.01f, 0.0f, 1.0f);
+                const f32 u = t - 2.0f;
+                const f32 tau = t * t * u * u;
+                nd = tau * fd + (1.0f - tau) * d;
+            } else {
+                nd = fd;
+            }
         } else {
             nd = sgn * (sigma + beta * (ad - sigma));
         }

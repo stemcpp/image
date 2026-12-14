@@ -199,10 +199,70 @@ Array<f64> gauss1d_kernel(f64 sigma, Allocator* alloc) {
     return k;
 }
 
+Array<f64> gauss1d_kernel_len(f64 sigma, i32 k_len, Allocator* alloc) {
+    if (k_len <= 0) {
+        return gauss1d_kernel(sigma, alloc);
+    }
+    if ((k_len & 1) == 0) {
+        k_len += 1;
+    }
+    const i32 half = k_len / 2;
+    Array<f64> k(as<usize>(k_len), 0.0, alloc);
+    f64 sum = 0.0;
+    const f64 inv2s2 = 0.5 / (sigma * sigma);
+    for (i32 i = -half; i <= half; ++i) {
+        const f64 w = keel::exp(-as<f64>(i * i) * inv2s2);
+        k[as<usize>(i + half)] = w;
+        sum += w;
+    }
+    const f64 inv = (sum > 0.0) ? (1.0 / sum) : 1.0;
+    for (usize i = 0; i < k.size(); ++i) {
+        k[i] *= inv;
+    }
+    return k;
+}
+
+inline f64 sample_padded_1d(const f64* src, usize stride, usize base, i32 idx, i32 n, PadMode mode,
+                            f64 pad_value) noexcept {
+    if (mode == PadMode::Constant && (idx < 0 || idx >= n)) {
+        return pad_value;
+    }
+    const i32 s = fold_index(idx, n, mode);
+    return src[base + as<usize>(s) * stride];
+}
+
 struct Off2D {
     i32 dr;
     i32 dc;
 };
+
+struct Off3D {
+    i32 dr;
+    i32 dc;
+    i32 dp;
+};
+
+void build_domain_offsets_3d(VolRef<u8> domain, Array<Off3D>& offs) {
+    const usize dom_h = domain.extent(0);
+    const usize dom_w = domain.extent(1);
+    const usize dom_d = domain.extent(2);
+    offs.clear();
+    offs.reserve(dom_h * dom_w * dom_d);
+    const i32 rh = as<i32>(dom_h) / 2;
+    const i32 ch = as<i32>(dom_w) / 2;
+    const i32 ph = as<i32>(dom_d) / 2;
+    const usize dom_plane = dom_h * dom_w;
+    const u8* dom = domain.data();
+    for (usize p = 0; p < dom_d; ++p) {
+        for (usize c = 0; c < dom_w; ++c) {
+            for (usize r = 0; r < dom_h; ++r) {
+                if (dom[p * dom_plane + c * dom_h + r] != 0) {
+                    offs.push_back(Off3D{as<i32>(r) - rh, as<i32>(c) - ch, as<i32>(p) - ph});
+                }
+            }
+        }
+    }
+}
 
 void build_domain_offsets(MatRef<u8> domain, Array<Off2D>& offs) {
     const usize dom_h = domain.rows();
@@ -332,10 +392,12 @@ Result<Kernel2D> fspecial_laplacian(f64 alpha, Allocator* alloc) {
     out.rows = 3;
     out.cols = 3;
     out.data = Array<f64>(9, 0.0, alloc);
+    const f64 corner = s * alpha;
+    const f64 edge = s * (1.0 - alpha);
     const f64 k[9] = {
-        s * alpha / 4.0,       s * (1.0 - alpha) / 4.0, s * alpha / 4.0,
-        s * (1.0 - alpha) / 4.0, -s,                    s * (1.0 - alpha) / 4.0,
-        s * alpha / 4.0,       s * (1.0 - alpha) / 4.0, s * alpha / 4.0,
+        corner, edge,    corner,
+        edge,   -4.0 * s, edge,
+        corner, edge,    corner,
     };
     for (usize i = 0; i < 9; ++i) {
         out.data[i] = k[i];
@@ -685,6 +747,312 @@ Error imfilter_2d(MatRef<f64> img, MatRef<f64> kernel, const ImfilterOptions& op
     return Error::ok();
 }
 
+Error imfilter_pages_2d(VolRef<f64> vol, MatRef<f64> kernel, const ImfilterOptions& opts,
+                        MutVolRef<f64> out) noexcept {
+    if (vol.empty() || kernel.empty()) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    const usize h = vol.extent(0);
+    const usize w = vol.extent(1);
+    const usize pages = vol.extent(2);
+    const usize out_h = opts.full ? (h + kernel.rows() - 1) : h;
+    const usize out_w = opts.full ? (w + kernel.cols() - 1) : w;
+    if (out.extent(0) != out_h || out.extent(1) != out_w || out.extent(2) != pages) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    const usize in_plane = h * w;
+    const usize out_plane = out_h * out_w;
+    for (usize p = 0; p < pages; ++p) {
+        KEEL_TRY(imfilter_2d(
+            MatRef<f64>(ArrayRef<f64>(vol.data() + p * in_plane, in_plane), h, w),
+            kernel, opts,
+            MutMatRef<f64>(MutArrayRef<f64>(out.data() + p * out_plane, out_plane), out_h, out_w)));
+    }
+    return Error::ok();
+}
+
+Error imfilter_3d(VolRef<f64> vol, VolRef<f64> kernel, const ImfilterOptions& opts,
+                  MutVolRef<f64> out) noexcept {
+    if (vol.empty() || kernel.empty()) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    const usize h = vol.extent(0);
+    const usize w = vol.extent(1);
+    const usize d = vol.extent(2);
+    const usize k_h = kernel.extent(0);
+    const usize k_w = kernel.extent(1);
+    const usize k_d = kernel.extent(2);
+    const usize out_h = opts.full ? (h + k_h - 1) : h;
+    const usize out_w = opts.full ? (w + k_w - 1) : w;
+    const usize out_d = opts.full ? (d + k_d - 1) : d;
+    if (out.extent(0) != out_h || out.extent(1) != out_w || out.extent(2) != out_d) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+
+    const i32 hi = as<i32>(h), wi = as<i32>(w), di = as<i32>(d);
+    const i32 kh = as<i32>(k_h), kw = as<i32>(k_w), kd = as<i32>(k_d);
+    const i32 off_r = opts.full ? (kh - 1) : ((kh - 1) / 2);
+    const i32 off_c = opts.full ? (kw - 1) : ((kw - 1) / 2);
+    const i32 off_p = opts.full ? (kd - 1) : ((kd - 1) / 2);
+    const usize in_plane = h * w;
+    const usize k_plane = k_h * k_w;
+    const usize out_plane = out_h * out_w;
+    const f64* src = vol.data();
+    const f64* kdata = kernel.data();
+    f64* dst = out.data();
+
+    for (usize op = 0; op < out_d; ++op) {
+        for (usize oc = 0; oc < out_w; ++oc) {
+            for (usize orow = 0; orow < out_h; ++orow) {
+                f64 s = 0.0;
+                for (i32 kp = 0; kp < kd; ++kp) {
+                    const i32 p_raw = as<i32>(op) + kp - off_p;
+                    const i32 kkp = opts.flip_kernel ? (kd - 1 - kp) : kp;
+                    const bool p_oob = (p_raw < 0 || p_raw >= di);
+                    const i32 ps = p_oob ? fold_index(p_raw, di, opts.boundary) : p_raw;
+                    for (i32 kj = 0; kj < kw; ++kj) {
+                        const i32 c_raw = as<i32>(oc) + kj - off_c;
+                        const i32 kkj = opts.flip_kernel ? (kw - 1 - kj) : kj;
+                        const bool c_oob = (c_raw < 0 || c_raw >= wi);
+                        const i32 cs = c_oob ? fold_index(c_raw, wi, opts.boundary) : c_raw;
+                        for (i32 ki = 0; ki < kh; ++ki) {
+                            const i32 r_raw = as<i32>(orow) + ki - off_r;
+                            const i32 kki = opts.flip_kernel ? (kh - 1 - ki) : ki;
+                            const f64 kv = kdata[as<usize>(kkp) * k_plane + as<usize>(kkj) * k_h +
+                                                 as<usize>(kki)];
+                            if (opts.boundary == PadMode::Constant &&
+                                (p_oob || c_oob || r_raw < 0 || r_raw >= hi)) {
+                                s += kv * opts.pad_value;
+                            } else {
+                                const i32 rs = (r_raw < 0 || r_raw >= hi)
+                                                   ? fold_index(r_raw, hi, opts.boundary)
+                                                   : r_raw;
+                                s += kv * src[as<usize>(ps) * in_plane + as<usize>(cs) * h +
+                                              as<usize>(rs)];
+                            }
+                        }
+                    }
+                }
+                dst[op * out_plane + oc * out_h + orow] = s;
+            }
+        }
+    }
+    return Error::ok();
+}
+
+Error gaussian_filter_2d_ex(VolRef<f64> vol, f64 sig_r, f64 sig_c, i32 fs_r, i32 fs_c,
+                            PadMode pad_mode, f64 pad_value, MutVolRef<f64> out,
+                            Allocator* alloc) {
+    if (vol.empty() || out.extent(0) != vol.extent(0) || out.extent(1) != vol.extent(1) ||
+        out.extent(2) != vol.extent(2) || !is_finite(sig_r) || !is_finite(sig_c) ||
+        !(sig_r > 0.0) || !(sig_c > 0.0)) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    const usize h = vol.extent(0);
+    const usize w = vol.extent(1);
+    const usize pages = vol.extent(2);
+    const usize plane = h * w;
+    ArenaTemp scratch = get_scratch(alloc);
+    const Array<f64> kr = gauss1d_kernel_len(sig_r, fs_r, scratch.allocator());
+    const Array<f64> kc = gauss1d_kernel_len(sig_c, fs_c, scratch.allocator());
+    const i32 hr = as<i32>(kr.size()) / 2;
+    const i32 hc = as<i32>(kc.size()) / 2;
+    const i32 hi = as<i32>(h);
+    const i32 wi = as<i32>(w);
+    Array<f64> tmp(plane, 0.0, scratch.allocator());
+
+    for (usize p = 0; p < pages; ++p) {
+        const f64* in_p = vol.data() + p * plane;
+        f64* out_p = out.data() + p * plane;
+        for (i32 c = 0; c < wi; ++c) {
+            const usize base = as<usize>(c) * h;
+            for (i32 r = 0; r < hi; ++r) {
+                f64 acc = 0.0;
+                for (i32 k = -hr; k <= hr; ++k) {
+                    acc += kr[as<usize>(k + hr)] *
+                           sample_padded_1d(in_p, 1u, base, r + k, hi, pad_mode, pad_value);
+                }
+                tmp[base + as<usize>(r)] = acc;
+            }
+        }
+        for (i32 r = 0; r < hi; ++r) {
+            const usize base = as<usize>(r);
+            for (i32 c = 0; c < wi; ++c) {
+                f64 acc = 0.0;
+                for (i32 k = -hc; k <= hc; ++k) {
+                    acc += kc[as<usize>(k + hc)] *
+                           sample_padded_1d(tmp.data(), h, base, c + k, wi, pad_mode, pad_value);
+                }
+                out_p[as<usize>(c) * h + as<usize>(r)] = acc;
+            }
+        }
+    }
+    return Error::ok();
+}
+
+Error gaussian_filter_3d_ex(VolRef<f64> vol, f64 sig_r, f64 sig_c, f64 sig_p, i32 fs_r, i32 fs_c,
+                            i32 fs_p, PadMode pad_mode, f64 pad_value, MutVolRef<f64> out,
+                            Allocator* alloc) {
+    const usize h = vol.extent(0), w = vol.extent(1), pages = vol.extent(2);
+    const usize plane = h * w;
+    const usize total = plane * pages;
+    if (vol.empty() || out.extent(0) != h || out.extent(1) != w || out.extent(2) != pages ||
+        !is_finite(sig_r) || !is_finite(sig_c) || !is_finite(sig_p) || !(sig_r > 0.0) ||
+        !(sig_c > 0.0) || !(sig_p > 0.0)) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    ArenaTemp scratch = get_scratch(alloc);
+    const Array<f64> kr = gauss1d_kernel_len(sig_r, fs_r, scratch.allocator());
+    const Array<f64> kc = gauss1d_kernel_len(sig_c, fs_c, scratch.allocator());
+    const Array<f64> kp = gauss1d_kernel_len(sig_p, fs_p, scratch.allocator());
+    const i32 hr = as<i32>(kr.size()) / 2;
+    const i32 hc = as<i32>(kc.size()) / 2;
+    const i32 hp = as<i32>(kp.size()) / 2;
+    const i32 hi = as<i32>(h), wi = as<i32>(w), pi = as<i32>(pages);
+    Array<f64> tmp1(total, 0.0, scratch.allocator());
+    Array<f64> tmp2(total, 0.0, scratch.allocator());
+
+    const f64* src = vol.data();
+    f64* dst = out.data();
+    for (i32 p = 0; p < pi; ++p) {
+        for (i32 c = 0; c < wi; ++c) {
+            const usize base = as<usize>(p) * plane + as<usize>(c) * h;
+            for (i32 r = 0; r < hi; ++r) {
+                f64 acc = 0.0;
+                for (i32 k = -hr; k <= hr; ++k) {
+                    acc += kr[as<usize>(k + hr)] *
+                           sample_padded_1d(src, 1u, base, r + k, hi, pad_mode, pad_value);
+                }
+                tmp1[base + as<usize>(r)] = acc;
+            }
+        }
+    }
+    for (i32 p = 0; p < pi; ++p) {
+        for (i32 r = 0; r < hi; ++r) {
+            const usize base = as<usize>(p) * plane + as<usize>(r);
+            for (i32 c = 0; c < wi; ++c) {
+                f64 acc = 0.0;
+                for (i32 k = -hc; k <= hc; ++k) {
+                    acc += kc[as<usize>(k + hc)] *
+                           sample_padded_1d(tmp1.data(), h, base, c + k, wi, pad_mode, pad_value);
+                }
+                tmp2[as<usize>(p) * plane + as<usize>(c) * h + as<usize>(r)] = acc;
+            }
+        }
+    }
+    for (i32 c = 0; c < wi; ++c) {
+        for (i32 r = 0; r < hi; ++r) {
+            const usize base = as<usize>(c) * h + as<usize>(r);
+            for (i32 p = 0; p < pi; ++p) {
+                f64 acc = 0.0;
+                for (i32 k = -hp; k <= hp; ++k) {
+                    acc += kp[as<usize>(k + hp)] *
+                           sample_padded_1d(tmp2.data(), plane, base, p + k, pi, pad_mode, pad_value);
+                }
+                dst[as<usize>(p) * plane + base] = acc;
+            }
+        }
+    }
+    return Error::ok();
+}
+
+Error box_filter_2d_ex(VolRef<f64> vol, i32 fh, i32 fw, PadMode pad_mode, f64 pad_value,
+                       f64 norm_factor, MutVolRef<f64> out, Allocator* alloc) {
+    const usize h = vol.extent(0), w = vol.extent(1), pages = vol.extent(2);
+    if (vol.empty() || fh <= 0 || fw <= 0 || (fh & 1) == 0 || (fw & 1) == 0 ||
+        out.extent(0) != h || out.extent(1) != w || out.extent(2) != pages ||
+        !is_finite(norm_factor)) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    const i32 hr = fh / 2, hc = fw / 2;
+    const i32 hi = as<i32>(h), wi = as<i32>(w);
+    const usize plane = h * w;
+    ArenaTemp scratch = get_scratch(alloc);
+    Array<f64> tmp(plane, 0.0, scratch.allocator());
+
+    for (usize p = 0; p < pages; ++p) {
+        const f64* in_p = vol.data() + p * plane;
+        f64* out_p = out.data() + p * plane;
+        for (i32 c = 0; c < wi; ++c) {
+            const usize base = as<usize>(c) * h;
+            for (i32 r = 0; r < hi; ++r) {
+                f64 acc = 0.0;
+                for (i32 k = -hr; k <= hr; ++k) {
+                    acc += sample_padded_1d(in_p, 1u, base, r + k, hi, pad_mode, pad_value);
+                }
+                tmp[base + as<usize>(r)] = acc;
+            }
+        }
+        for (i32 r = 0; r < hi; ++r) {
+            const usize base = as<usize>(r);
+            for (i32 c = 0; c < wi; ++c) {
+                f64 acc = 0.0;
+                for (i32 k = -hc; k <= hc; ++k) {
+                    acc += sample_padded_1d(tmp.data(), h, base, c + k, wi, pad_mode, pad_value);
+                }
+                out_p[as<usize>(c) * h + as<usize>(r)] = acc * norm_factor;
+            }
+        }
+    }
+    return Error::ok();
+}
+
+Error box_filter_3d_ex(VolRef<f64> vol, i32 fh, i32 fw, i32 fp, PadMode pad_mode, f64 pad_value,
+                       f64 norm_factor, MutVolRef<f64> out, Allocator* alloc) {
+    const usize h = vol.extent(0), w = vol.extent(1), pages = vol.extent(2);
+    const usize plane = h * w, total = plane * pages;
+    if (vol.empty() || fh <= 0 || fw <= 0 || fp <= 0 || (fh & 1) == 0 || (fw & 1) == 0 ||
+        (fp & 1) == 0 || out.extent(0) != h || out.extent(1) != w || out.extent(2) != pages ||
+        !is_finite(norm_factor)) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    const i32 hr = fh / 2, hc = fw / 2, hp = fp / 2;
+    const i32 hi = as<i32>(h), wi = as<i32>(w), pi = as<i32>(pages);
+    ArenaTemp scratch = get_scratch(alloc);
+    Array<f64> tmp1(total, 0.0, scratch.allocator());
+    Array<f64> tmp2(total, 0.0, scratch.allocator());
+    const f64* src = vol.data();
+    f64* dst = out.data();
+
+    for (i32 p = 0; p < pi; ++p) {
+        for (i32 c = 0; c < wi; ++c) {
+            const usize base = as<usize>(p) * plane + as<usize>(c) * h;
+            for (i32 r = 0; r < hi; ++r) {
+                f64 acc = 0.0;
+                for (i32 k = -hr; k <= hr; ++k) {
+                    acc += sample_padded_1d(src, 1u, base, r + k, hi, pad_mode, pad_value);
+                }
+                tmp1[base + as<usize>(r)] = acc;
+            }
+        }
+    }
+    for (i32 p = 0; p < pi; ++p) {
+        for (i32 r = 0; r < hi; ++r) {
+            const usize base = as<usize>(p) * plane + as<usize>(r);
+            for (i32 c = 0; c < wi; ++c) {
+                f64 acc = 0.0;
+                for (i32 k = -hc; k <= hc; ++k) {
+                    acc += sample_padded_1d(tmp1.data(), h, base, c + k, wi, pad_mode, pad_value);
+                }
+                tmp2[as<usize>(p) * plane + as<usize>(c) * h + as<usize>(r)] = acc;
+            }
+        }
+    }
+    for (i32 c = 0; c < wi; ++c) {
+        for (i32 r = 0; r < hi; ++r) {
+            const usize base = as<usize>(c) * h + as<usize>(r);
+            for (i32 p = 0; p < pi; ++p) {
+                f64 acc = 0.0;
+                for (i32 k = -hp; k <= hp; ++k) {
+                    acc += sample_padded_1d(tmp2.data(), plane, base, p + k, pi, pad_mode, pad_value);
+                }
+                dst[as<usize>(p) * plane + base] = acc * norm_factor;
+            }
+        }
+    }
+    return Error::ok();
+}
+
 Error box_filter_2d_replicate(MatRef<u8> in, i32 filter_size, MutMatRef<u8> out, Allocator* alloc) {
     const usize height = in.rows();
     const usize width = in.cols();
@@ -900,6 +1268,11 @@ Error modefilt(VolRef<u8> src, i32 fh, i32 fw, i32 fd, PadMode pad_mode,
                         best_val = v;
                     }
                 }
+                const u8 center = src_col_major[as<usize>(p) * plane + as<usize>(c) * height +
+                                                as<usize>(r)];
+                if (hist[center] == best_cnt) {
+                    best_val = as<i32>(center);
+                }
                 out_col_major[as<usize>(p) * plane + as<usize>(c) * height + as<usize>(r)] =
                     as<u8>(best_val);
             }
@@ -975,6 +1348,8 @@ Error modefilt(VolRef<f64> src, i32 fh, i32 fw, i32 fd, PadMode pad_mode, MutVol
                     continue;
                 }
                 sort(vals.as_mut_ref());
+                const f64 center = src_col_major[as<usize>(p) * plane + as<usize>(c) * height +
+                                                 as<usize>(r)];
                 i32 best_cnt = -1;
                 f64 best_val = 0.0;
                 for (usize vi = 0; vi < vals.size();) {
@@ -983,7 +1358,7 @@ Error modefilt(VolRef<f64> src, i32 fh, i32 fw, i32 fd, PadMode pad_mode, MutVol
                         ++vj;
                     }
                     const i32 cnt = as<i32>(vj - vi);
-                    if (cnt > best_cnt) {
+                    if (cnt > best_cnt || (cnt == best_cnt && vals[vi] == center)) {
                         best_cnt = cnt;
                         best_val = vals[vi];
                     }
@@ -1150,6 +1525,51 @@ Error medfilt2(MatRef<f64> src_mat, i32 rows, i32 cols, MutMatRef<f64> out, Allo
     return Error::ok();
 }
 
+Error medfilt2_ex(MatRef<f64> src_mat, i32 rows, i32 cols, PadMode pad_mode, f64 pad_value,
+                  MutMatRef<f64> out, Allocator* alloc) {
+    if (pad_mode == PadMode::Constant && pad_value == 0.0) {
+        return medfilt2(src_mat, rows, cols, out, alloc);
+    }
+    const usize height = src_mat.rows();
+    const usize width = src_mat.cols();
+    const usize n = height * width;
+    if (src_mat.empty() || rows <= 0 || cols <= 0 || out.rows() != height || out.cols() != width) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+
+    ArenaTemp scratch = get_scratch(alloc);
+    Array<f64> src_copy(scratch.allocator());
+    const f64* src = src_mat.data();
+    f64* out_col_major = out.data();
+    if (out_col_major == src) {
+        src_copy.resize(n);
+        for (usize i = 0; i < n; ++i) src_copy[i] = src[i];
+        src = src_copy.data();
+    }
+
+    const i32 h = as<i32>(height);
+    const i32 w = as<i32>(width);
+    const i32 half_r = rows / 2;
+    const i32 half_c = cols / 2;
+    Array<f64> window(as<usize>(rows) * as<usize>(cols), 0.0, scratch.allocator());
+
+    for (i32 oc = 0; oc < w; ++oc) {
+        for (i32 orow = 0; orow < h; ++orow) {
+            usize idx = 0;
+            for (i32 kj = 0; kj < cols; ++kj) {
+                const i32 c_in = oc + kj - half_c;
+                for (i32 ki = 0; ki < rows; ++ki) {
+                    const i32 r_in = orow + ki - half_r;
+                    window[idx++] = sample_padded_2d(src, r_in, c_in, h, w, pad_mode, pad_value);
+                }
+            }
+            out_col_major[as<usize>(oc) * height + as<usize>(orow)] =
+                median_of_buffer(window.data(), idx);
+        }
+    }
+    return Error::ok();
+}
+
 Error imsharpen_2d(MatRef<f64> img, f64 radius, f64 amount, f64 threshold, MutMatRef<f64> out,
                    Allocator* alloc) {
     const usize height = img.rows();
@@ -1204,60 +1624,153 @@ Error imsharpen_2d(MatRef<f64> img, f64 radius, f64 amount, f64 threshold, MutMa
     return Error::ok();
 }
 
-Error imbilatfilt_2d(MatRef<f64> img, f64 degree_of_smoothing, f64 spatial_sigma,
-                     MutMatRef<f64> out, Allocator* alloc) {
+Error imbilatfilt_2d_ex(MatRef<f64> img, f64 degree_of_smoothing, f64 spatial_sigma,
+                         i32 nhood_size, PadMode pad_mode, f64 pad_value, MutMatRef<f64> out,
+                         Allocator* alloc) {
     const usize height = img.rows();
     const usize width = img.cols();
     if (img.empty() || out.rows() != height || out.cols() != width ||
         !is_finite(degree_of_smoothing) || !(degree_of_smoothing > 0.0) ||
-        (spatial_sigma > 0.0 && (!is_finite(spatial_sigma) || spatial_sigma > 1e6))) {
+        !is_finite(spatial_sigma) || !(spatial_sigma > 0.0) || spatial_sigma > 1e6 ||
+        nhood_size < 1 || (nhood_size % 2) == 0) {
         return Error{ErrorCode::InvalidArgument, 0};
     }
-    if (!(spatial_sigma > 0.0)) {
-        spatial_sigma = 1.0;
-    }
 
-    const i32 half = max(1, as<i32>(keel::ceil(2.0 * spatial_sigma)));
-    const i32 win = 2 * half + 1;
+    const i32 half = (nhood_size - 1) / 2;
     const f64 inv2ss = 0.5 / (spatial_sigma * spatial_sigma);
     const f64 inv2dos = 0.5 / degree_of_smoothing;
 
     ArenaTemp scratch = get_scratch(alloc);
-    Array<f64> sw(as<usize>(win) * as<usize>(win), 0.0, scratch.allocator());
+    Array<f64> sw(as<usize>(nhood_size) * as<usize>(nhood_size), 0.0, scratch.allocator());
     for (i32 di = -half; di <= half; ++di) {
         for (i32 dj = -half; dj <= half; ++dj) {
-            sw[as<usize>(di + half) * as<usize>(win) + as<usize>(dj + half)] =
+            sw[as<usize>(di + half) * as<usize>(nhood_size) + as<usize>(dj + half)] =
                 keel::exp(-as<f64>(di * di + dj * dj) * inv2ss);
         }
     }
 
+    const usize mp = height + as<usize>(2 * half);
+    const usize wp = width + as<usize>(2 * half);
+    Array<f64> padded(mp * wp, 0.0, scratch.allocator());
+    KEEL_TRY(padarray(img, half, half, half, half, pad_mode, pad_value,
+                      MutMatRef<f64>(padded.as_mut_ref(), mp, wp)));
+
     const f64* img_col_major = img.data();
     f64* out_col_major = out.data();
-    const i32 h = as<i32>(height);
-    const i32 w = as<i32>(width);
-    for (i32 oc = 0; oc < w; ++oc) {
-        for (i32 orow = 0; orow < h; ++orow) {
-            const f64 ic = img_col_major[as<usize>(oc) * height + as<usize>(orow)];
+    for (usize c = 0; c < width; ++c) {
+        const i32 pc = as<i32>(c) + half;
+        for (usize r = 0; r < height; ++r) {
+            const i32 pr = as<i32>(r) + half;
+            const f64 ic = img_col_major[c * height + r];
             f64 sum_w = 0.0;
-            f64 sum_v = 0.0;
+            f64 sum_delta = 0.0;
             for (i32 dj = -half; dj <= half; ++dj) {
-                const i32 c = clamp(oc + dj, 0, w - 1);
+                const usize col_off = as<usize>(pc + dj) * mp;
                 for (i32 di = -half; di <= half; ++di) {
-                    const i32 r = clamp(orow + di, 0, h - 1);
-                    const f64 v = img_col_major[as<usize>(c) * height + as<usize>(r)];
-                    const f64 di_v = v - ic;
-                    const f64 rw = keel::exp(-(di_v * di_v) * inv2dos);
-                    const f64 wt =
-                        sw[as<usize>(di + half) * as<usize>(win) + as<usize>(dj + half)] * rw;
+                    const f64 v = padded[col_off + as<usize>(pr + di)];
+                    const f64 dv = v - ic;
+                    const f64 wt = sw[as<usize>(di + half) * as<usize>(nhood_size) + as<usize>(dj + half)] *
+                                   keel::exp(-(dv * dv) * inv2dos);
                     sum_w += wt;
-                    sum_v += wt * v;
+                    sum_delta += wt * dv;
                 }
             }
-            out_col_major[as<usize>(oc) * height + as<usize>(orow)] =
-                (sum_w > 0.0) ? (sum_v / sum_w) : ic;
+            out_col_major[c * height + r] = (sum_w > 0.0) ? (ic + sum_delta / sum_w) : ic;
         }
     }
     return Error::ok();
+}
+
+Error imbilatfilt_rgb_ex(VolRef<f64> rgb, f64 degree_of_smoothing, f64 spatial_sigma,
+                          i32 nhood_size, PadMode pad_mode, f64 pad_value, MutVolRef<f64> out,
+                          Allocator* alloc) {
+    const usize height = rgb.extent(0);
+    const usize width = rgb.extent(1);
+    const usize chans = rgb.extent(2);
+    if (rgb.empty() || chans != 3u || out.extent(0) != height || out.extent(1) != width ||
+        out.extent(2) != 3u || !is_finite(degree_of_smoothing) || !(degree_of_smoothing > 0.0) ||
+        !is_finite(spatial_sigma) || !(spatial_sigma > 0.0) || spatial_sigma > 1e6 ||
+        nhood_size < 1 || (nhood_size % 2) == 0) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+
+    const i32 half = (nhood_size - 1) / 2;
+    const f64 inv2ss = 0.5 / (spatial_sigma * spatial_sigma);
+    const f64 inv2dos = 0.5 / degree_of_smoothing;
+
+    ArenaTemp scratch = get_scratch(alloc);
+    Array<f64> sw(as<usize>(nhood_size) * as<usize>(nhood_size), 0.0, scratch.allocator());
+    for (i32 di = -half; di <= half; ++di) {
+        for (i32 dj = -half; dj <= half; ++dj) {
+            sw[as<usize>(di + half) * as<usize>(nhood_size) + as<usize>(dj + half)] =
+                keel::exp(-as<f64>(di * di + dj * dj) * inv2ss);
+        }
+    }
+
+    const usize hw = height * width;
+    const usize mp = height + as<usize>(2 * half);
+    const usize wp = width + as<usize>(2 * half);
+    const usize mwp = mp * wp;
+    Array<f64> pad0(mwp, 0.0, scratch.allocator());
+    Array<f64> pad1(mwp, 0.0, scratch.allocator());
+    Array<f64> pad2(mwp, 0.0, scratch.allocator());
+    const f64* src = rgb.data();
+    KEEL_TRY(padarray(MatRef<f64>(ArrayRef<f64>(src + 0u * hw, hw), height, width), half, half,
+                      half, half, pad_mode, pad_value, MutMatRef<f64>(pad0.as_mut_ref(), mp, wp)));
+    KEEL_TRY(padarray(MatRef<f64>(ArrayRef<f64>(src + 1u * hw, hw), height, width), half, half,
+                      half, half, pad_mode, pad_value, MutMatRef<f64>(pad1.as_mut_ref(), mp, wp)));
+    KEEL_TRY(padarray(MatRef<f64>(ArrayRef<f64>(src + 2u * hw, hw), height, width), half, half,
+                      half, half, pad_mode, pad_value, MutMatRef<f64>(pad2.as_mut_ref(), mp, wp)));
+
+    f64* dst = out.data();
+    for (usize c = 0; c < width; ++c) {
+        const i32 pc = as<i32>(c) + half;
+        for (usize r = 0; r < height; ++r) {
+            const i32 pr = as<i32>(r) + half;
+            const usize idx = c * height + r;
+            const f64 c0 = src[0u * hw + idx];
+            const f64 c1 = src[1u * hw + idx];
+            const f64 c2 = src[2u * hw + idx];
+            f64 sum_w = 0.0;
+            f64 sd0 = 0.0;
+            f64 sd1 = 0.0;
+            f64 sd2 = 0.0;
+            for (i32 dj = -half; dj <= half; ++dj) {
+                const usize col_off = as<usize>(pc + dj) * mp;
+                for (i32 di = -half; di <= half; ++di) {
+                    const usize pi = col_off + as<usize>(pr + di);
+                    const f64 d0 = pad0[pi] - c0;
+                    const f64 d1 = pad1[pi] - c1;
+                    const f64 d2 = pad2[pi] - c2;
+                    const f64 dist2 = d0 * d0 + d1 * d1 + d2 * d2;
+                    const f64 wt = sw[as<usize>(di + half) * as<usize>(nhood_size) + as<usize>(dj + half)] *
+                                   keel::exp(-dist2 * inv2dos);
+                    sum_w += wt;
+                    sd0 += wt * d0;
+                    sd1 += wt * d1;
+                    sd2 += wt * d2;
+                }
+            }
+            if (sum_w > 0.0) {
+                dst[0u * hw + idx] = c0 + sd0 / sum_w;
+                dst[1u * hw + idx] = c1 + sd1 / sum_w;
+                dst[2u * hw + idx] = c2 + sd2 / sum_w;
+            } else {
+                dst[0u * hw + idx] = c0;
+                dst[1u * hw + idx] = c1;
+                dst[2u * hw + idx] = c2;
+            }
+        }
+    }
+    return Error::ok();
+}
+
+Error imbilatfilt_2d(MatRef<f64> img, f64 degree_of_smoothing, f64 spatial_sigma,
+                     MutMatRef<f64> out, Allocator* alloc) {
+    const f64 eff_sigma = (spatial_sigma > 0.0) ? spatial_sigma : 1.0;
+    const i32 half = max(1, as<i32>(keel::ceil(2.0 * eff_sigma)));
+    return imbilatfilt_2d_ex(img, degree_of_smoothing, eff_sigma, 2 * half + 1,
+                             PadMode::Replicate, 0.0, out, alloc);
 }
 
 Error stdfilt_2d(MatRef<f64> img, MatRef<u8> domain, MutMatRef<f64> out, Allocator* alloc) {
@@ -1350,6 +1863,52 @@ Error stdfilt_2d(MatRef<f64> img, MatRef<u8> domain, MutMatRef<f64> out, Allocat
             }
             out_col_major[as<usize>(c) * height + as<usize>(r)] =
                 (m > 1) ? keel::sqrt(v / as<f64>(m - 1)) : 0.0;
+        }
+    }
+    return Error::ok();
+}
+
+Error stdfilt_3d(VolRef<f64> vol, VolRef<u8> domain, MutVolRef<f64> out, Allocator* alloc) {
+    const usize height = vol.extent(0), width = vol.extent(1), pages = vol.extent(2);
+    const usize n = height * width * pages;
+    if (vol.empty() || domain.empty() || out.extent(0) != height || out.extent(1) != width ||
+        out.extent(2) != pages) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    ArenaTemp scratch = get_scratch(alloc);
+    Array<Off3D> offs(scratch.allocator());
+    build_domain_offsets_3d(domain, offs);
+    const usize m = offs.size();
+    f64* out_cm = out.data();
+    if (m == 0) {
+        fill(out_cm, out_cm + n, 0.0);
+        return Error::ok();
+    }
+    const f64* src = vol.data();
+    const usize plane = height * width;
+    const i32 hi = as<i32>(height), wi = as<i32>(width), pi = as<i32>(pages);
+    for (i32 p = 0; p < pi; ++p) {
+        for (i32 c = 0; c < wi; ++c) {
+            for (i32 r = 0; r < hi; ++r) {
+                f64 sum = 0.0;
+                for (usize k = 0; k < m; ++k) {
+                    const usize rs = as<usize>(fold_index(r + offs[k].dr, hi, PadMode::Symmetric));
+                    const usize cs = as<usize>(fold_index(c + offs[k].dc, wi, PadMode::Symmetric));
+                    const usize ps = as<usize>(fold_index(p + offs[k].dp, pi, PadMode::Symmetric));
+                    sum += src[ps * plane + cs * height + rs];
+                }
+                const f64 mu = sum / as<f64>(m);
+                f64 v = 0.0;
+                for (usize k = 0; k < m; ++k) {
+                    const usize rs = as<usize>(fold_index(r + offs[k].dr, hi, PadMode::Symmetric));
+                    const usize cs = as<usize>(fold_index(c + offs[k].dc, wi, PadMode::Symmetric));
+                    const usize ps = as<usize>(fold_index(p + offs[k].dp, pi, PadMode::Symmetric));
+                    const f64 diff = src[ps * plane + cs * height + rs] - mu;
+                    v += diff * diff;
+                }
+                out_cm[as<usize>(p) * plane + as<usize>(c) * height + as<usize>(r)] =
+                    (m > 1) ? keel::sqrt(v / as<f64>(m - 1)) : 0.0;
+            }
         }
     }
     return Error::ok();
@@ -1516,6 +2075,46 @@ Error rangefilt_2d(MatRef<f64> img, MatRef<u8> domain, MutMatRef<f64> out, Alloc
                 }
             }
             out_col_major[as<usize>(c) * height + as<usize>(r)] = mx - mn;
+        }
+    }
+    return Error::ok();
+}
+
+Error rangefilt_3d(VolRef<f64> vol, VolRef<u8> domain, MutVolRef<f64> out, Allocator* alloc) {
+    const usize height = vol.extent(0), width = vol.extent(1), pages = vol.extent(2);
+    const usize n = height * width * pages;
+    if (vol.empty() || domain.empty() || out.extent(0) != height || out.extent(1) != width ||
+        out.extent(2) != pages) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    ArenaTemp scratch = get_scratch(alloc);
+    Array<Off3D> offs(scratch.allocator());
+    build_domain_offsets_3d(domain, offs);
+    const usize m = offs.size();
+    f64* out_cm = out.data();
+    if (m == 0) {
+        fill(out_cm, out_cm + n, 0.0);
+        return Error::ok();
+    }
+    const f64* src = vol.data();
+    const usize plane = height * width;
+    const i32 hi = as<i32>(height), wi = as<i32>(width), pi = as<i32>(pages);
+    const f64 pos_inf = Limits<f64>::infinity();
+    for (i32 p = 0; p < pi; ++p) {
+        for (i32 c = 0; c < wi; ++c) {
+            for (i32 r = 0; r < hi; ++r) {
+                f64 mn = pos_inf;
+                f64 mx = -pos_inf;
+                for (usize k = 0; k < m; ++k) {
+                    const usize rs = as<usize>(fold_index(r + offs[k].dr, hi, PadMode::Symmetric));
+                    const usize cs = as<usize>(fold_index(c + offs[k].dc, wi, PadMode::Symmetric));
+                    const usize ps = as<usize>(fold_index(p + offs[k].dp, pi, PadMode::Symmetric));
+                    const f64 v = src[ps * plane + cs * height + rs];
+                    if (v < mn) mn = v;
+                    if (v > mx) mx = v;
+                }
+                out_cm[as<usize>(p) * plane + as<usize>(c) * height + as<usize>(r)] = mx - mn;
+            }
         }
     }
     return Error::ok();
@@ -1752,7 +2351,8 @@ Error imgaussfilt3(VolRef<f64> vol, f64 sig_h, f64 sig_w, f64 sig_p, MutVolRef<f
     return Error::ok();
 }
 
-Error medfilt3(VolRef<f64> vol, i32 m, i32 n, i32 p, MutVolRef<f64> out, Allocator* alloc) {
+Error medfilt3_ex(VolRef<f64> vol, i32 m, i32 n, i32 p, PadMode pad_mode, f64 pad_value,
+                  MutVolRef<f64> out, Allocator* alloc) {
     if (m <= 0) m = 3;
     if (n <= 0) n = 3;
     if (p <= 0) p = 3;
@@ -1790,13 +2390,25 @@ Error medfilt3(VolRef<f64> vol, i32 m, i32 n, i32 p, MutVolRef<f64> out, Allocat
             for (i32 ri = 0; ri < h; ++ri) {
                 usize idx = 0;
                 for (i32 kp = -hp; kp <= hp; ++kp) {
-                    const i32 ps = fold_index(pi + kp, d, PadMode::Symmetric);
+                    const i32 p_raw = pi + kp;
+                    const bool p_oob = (p_raw < 0 || p_raw >= d);
+                    const i32 ps = p_oob ? fold_index(p_raw, d, pad_mode) : p_raw;
                     for (i32 kc = -hn; kc <= hn; ++kc) {
-                        const i32 cs = fold_index(ci + kc, w, PadMode::Symmetric);
+                        const i32 c_raw = ci + kc;
+                        const bool c_oob = (c_raw < 0 || c_raw >= w);
+                        const i32 cs = c_oob ? fold_index(c_raw, w, pad_mode) : c_raw;
                         for (i32 kr = -hm; kr <= hm; ++kr) {
-                            const i32 rs = fold_index(ri + kr, h, PadMode::Symmetric);
-                            window[idx++] = src[as<usize>(ps) * plane + as<usize>(cs) * height +
-                                                as<usize>(rs)];
+                            const i32 r_raw = ri + kr;
+                            if (pad_mode == PadMode::Constant &&
+                                (p_oob || c_oob || r_raw < 0 || r_raw >= h)) {
+                                window[idx++] = pad_value;
+                            } else {
+                                const i32 rs = (r_raw < 0 || r_raw >= h)
+                                                   ? fold_index(r_raw, h, pad_mode)
+                                                   : r_raw;
+                                window[idx++] = src[as<usize>(ps) * plane + as<usize>(cs) * height +
+                                                    as<usize>(rs)];
+                            }
                         }
                     }
                 }
@@ -1806,6 +2418,10 @@ Error medfilt3(VolRef<f64> vol, i32 m, i32 n, i32 p, MutVolRef<f64> out, Allocat
         }
     }
     return Error::ok();
+}
+
+Error medfilt3(VolRef<f64> vol, i32 m, i32 n, i32 p, MutVolRef<f64> out, Allocator* alloc) {
+    return medfilt3_ex(vol, m, n, p, PadMode::Symmetric, 0.0, out, alloc);
 }
 
 Error convmtx2(MatRef<f64> h, usize m, usize n, MutMatRef<f64> out) noexcept {
@@ -1840,6 +2456,36 @@ Error convmtx2(MatRef<f64> h, usize m, usize n, MutMatRef<f64> out) noexcept {
                     const usize out_c = c_in + j;
                     const usize p_idx = out_c * out_rows + out_r;
                     out_col_major[k * p_rows + p_idx] = hv;
+                }
+            }
+        }
+    }
+    return Error::ok();
+}
+
+Error convmtx2_triplets(MatRef<f64> h, usize m, usize n, Array<i64>& out_rows,
+                        Array<i64>& out_cols, Array<f64>& out_vals) {
+    const usize h_rows = h.rows();
+    const usize h_cols = h.cols();
+    if (h.empty() || m == 0 || n == 0) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    const usize out_rows_n = m + h_rows - 1;
+    const f64* h_cm = h.data();
+    out_rows.clear();
+    out_cols.clear();
+    out_vals.clear();
+    for (usize c_in = 0; c_in < n; ++c_in) {
+        for (usize r_in = 0; r_in < m; ++r_in) {
+            const i64 k = as<i64>(c_in * m + r_in);
+            for (usize j = 0; j < h_cols; ++j) {
+                for (usize i = 0; i < h_rows; ++i) {
+                    const f64 hv = h_cm[j * h_rows + i];
+                    if (hv == 0.0) continue;
+                    const i64 p_idx = as<i64>((c_in + j) * out_rows_n + (r_in + i));
+                    out_rows.push_back(p_idx);
+                    out_cols.push_back(k);
+                    out_vals.push_back(hv);
                 }
             }
         }
@@ -1993,6 +2639,144 @@ Error imdiffusefilt_2d(MatRef<f64> img_mat, ArrayRef<f64> grad_thresh_per_iter, 
     return Error::ok();
 }
 
+Error imdiffusefilt_3d(VolRef<f64> vol, ArrayRef<f64> grad_thresh_per_iter, bool maximal_conn,
+                       bool exponential_cond, MutVolRef<f64> out, Allocator* alloc) {
+    const usize height = vol.extent(0);
+    const usize width = vol.extent(1);
+    const usize depth = vol.extent(2);
+    const usize hw = height * width;
+    const usize n = hw * depth;
+    if (vol.empty() || out.extent(0) != height || out.extent(1) != width || out.extent(2) != depth) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    for (usize i = 0; i < grad_thresh_per_iter.size(); ++i) {
+        if (!(grad_thresh_per_iter[i] > 0.0) || !is_finite(grad_thresh_per_iter[i])) {
+            return Error{ErrorCode::InvalidArgument, 0};
+        }
+    }
+    const f64* vol_col_major = vol.data();
+    f64* out_col_major = out.data();
+    if (grad_thresh_per_iter.empty()) {
+        for (usize i = 0; i < n; ++i) out_col_major[i] = vol_col_major[i];
+        return Error::ok();
+    }
+
+    ArenaTemp scratch = get_scratch(alloc);
+    Array<f64> cur(ArrayRef<f64>(vol_col_major, n), scratch.allocator());
+    Array<f64> upd(n, 0.0, scratch.allocator());
+    const usize mp = height + 2u;
+    const usize wp = width + 2u;
+    const usize dp = depth + 2u;
+    const usize mwp = mp * wp;
+    Array<f64> pad(mwp * dp, 0.0, scratch.allocator());
+
+    auto conductance = [exponential_cond](f64 diff, f64 k_val) noexcept -> f64 {
+        const f64 r = diff / k_val;
+        return exponential_cond ? keel::exp(-(r * r)) : (1.0 / (1.0 + r * r));
+    };
+
+    const f64 rate = maximal_conn ? (3.0 / 44.0) : (1.0 / 6.0);
+    auto clamp_idx3 = [](i64 v, usize dim) noexcept -> usize {
+        if (v < 0) return 0u;
+        if (v >= as<i64>(dim)) return dim - 1u;
+        return as<usize>(v);
+    };
+
+    for (usize it = 0; it < grad_thresh_per_iter.size(); ++it) {
+        const f64 k_val = grad_thresh_per_iter[it];
+        for (usize pz = 0; pz < dp; ++pz) {
+            const usize sz = clamp_idx3(as<i64>(pz) - 1, depth);
+            for (usize pc = 0; pc < wp; ++pc) {
+                const usize sc = clamp_idx3(as<i64>(pc) - 1, width);
+                for (usize pr = 0; pr < mp; ++pr) {
+                    const usize sr = clamp_idx3(as<i64>(pr) - 1, height);
+                    pad[pz * mwp + pc * mp + pr] = cur[sz * hw + sc * height + sr];
+                }
+            }
+        }
+
+        for (usize z = 0; z < depth; ++z) {
+            for (usize c = 0; c < width; ++c) {
+                for (usize r = 0; r < height; ++r) {
+                    const f64 ci = cur[z * hw + c * height + r];
+                    f64 delta = 0.0;
+                    for (i32 dz = -1; dz <= 1; ++dz) {
+                        const usize zoff = as<usize>(as<i32>(z) + 1 + dz) * mwp;
+                        for (i32 dc = -1; dc <= 1; ++dc) {
+                            const usize coff = zoff + as<usize>(as<i32>(c) + 1 + dc) * mp;
+                            for (i32 dr = -1; dr <= 1; ++dr) {
+                                const i32 manhattan = keel::abs(dr) + keel::abs(dc) + keel::abs(dz);
+                                if (manhattan == 0) continue;
+                                if (!maximal_conn && manhattan > 1) continue;
+                                const f64 w = (manhattan == 1) ? 1.0
+                                            : ((manhattan == 2) ? 0.5 : (1.0 / 3.0));
+                                const f64 df = pad[coff + as<usize>(as<i32>(r) + 1 + dr)] - ci;
+                                delta += w * conductance(df, k_val) * df;
+                            }
+                        }
+                    }
+                    upd[z * hw + c * height + r] = ci + rate * delta;
+                }
+            }
+        }
+        swap(cur, upd);
+    }
+
+    for (usize i = 0; i < n; ++i) out_col_major[i] = cur[i];
+    return Error::ok();
+}
+
+usize gabor_kernel_size(f64 wavelength, f64 sfb, f64 aspect) noexcept {
+    if (!is_finite(wavelength) || !(wavelength >= 2.0) || !is_finite(sfb) || !(sfb > 0.0) ||
+        !is_finite(aspect) || !(aspect > 0.0)) {
+        return 0u;
+    }
+    const f64 ratio = (sfb > 60.0) ? 1.0 : ((keel::pow(2.0, sfb) + 1.0) / (keel::pow(2.0, sfb) - 1.0));
+    const f64 sx = wavelength / kPi * keel::sqrt(keel::log(2.0) * 0.5) * ratio;
+    const f64 sy = sx / aspect;
+    const i32 rx = as<i32>(keel::ceil(7.0 * sx));
+    const i32 ry = as<i32>(keel::ceil(7.0 * sy));
+    const i32 rad = max(rx, ry);
+    return as<usize>(2 * rad + 1);
+}
+
+Error gabor_spatial_kernel(f64 wavelength, f64 orientation_deg, f64 sfb, f64 aspect,
+                           MutMatRef<c64> out) noexcept {
+    if (!is_finite(wavelength) || !(wavelength >= 2.0) || !is_finite(orientation_deg) ||
+        !is_finite(sfb) || !(sfb > 0.0) || !is_finite(aspect) || !(aspect > 0.0)) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    const f64 ratio = (sfb > 60.0) ? 1.0 : ((keel::pow(2.0, sfb) + 1.0) / (keel::pow(2.0, sfb) - 1.0));
+    const f64 sx = wavelength / kPi * keel::sqrt(keel::log(2.0) * 0.5) * ratio;
+    const f64 sy = sx / aspect;
+    const i32 rx = as<i32>(keel::ceil(7.0 * sx));
+    const i32 ry = as<i32>(keel::ceil(7.0 * sy));
+    const i32 rad = max(rx, ry);
+    const usize sz = as<usize>(2 * rad + 1);
+    if (out.rows() != sz || out.cols() != sz) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    const f64 th = -orientation_deg * kPi / 180.0;
+    const f64 ct = keel::cos(th);
+    const f64 st = keel::sin(th);
+    const f64 inv2sx2 = 0.5 / (sx * sx);
+    const f64 inv2sy2 = 0.5 / (sy * sy);
+    const f64 freq2pi = kTau / wavelength;
+    c64* dst = out.data();
+    for (usize c = 0; c < sz; ++c) {
+        const f64 x = as<f64>(as<i32>(c) - rad);
+        for (usize r = 0; r < sz; ++r) {
+            const f64 y = as<f64>(as<i32>(r) - rad);
+            const f64 xp = x * ct + y * st;
+            const f64 yp = -x * st + y * ct;
+            const f64 env = keel::exp(-(xp * xp * inv2sx2 + yp * yp * inv2sy2));
+            const f64 phase = freq2pi * xp;
+            dst[c * sz + r] = c64(env * keel::cos(phase), env * keel::sin(phase));
+        }
+    }
+    return Error::ok();
+}
+
 Error imgaborfilt_2d(MatRef<f64> img, f64 wavelength, f64 orientation_deg, f64 sfb, f64 aspect,
                      MutMatRef<f64> out_mag, MutMatRef<f64> out_phase, Allocator* alloc) {
     const usize height = img.rows();
@@ -2099,8 +2883,38 @@ Error imgaborfilt_2d(MatRef<f64> img, f64 wavelength, f64 orientation_deg, f64 s
             const c64 z = buf0[(c + ru) * mp + (rr + ru)];
             const usize dst = c * height + rr;
             out_mag_col_major[dst] = keel::hypot(z.real(), z.imag());
-            out_phase_col_major[dst] = keel::atan2(z.imag(), z.real());
+            if (out_phase_col_major != nullptr) {
+                out_phase_col_major[dst] = keel::atan2(z.imag(), z.real());
+            }
         }
+    }
+    return Error::ok();
+}
+
+Error imgaborfilt_bank_2d(MatRef<f64> img, ArrayRef<f64> wavelengths, ArrayRef<f64> orientations,
+                          ArrayRef<f64> sfbs, ArrayRef<f64> aspects, MutVolRef<f64> out_mag,
+                          MutVolRef<f64> out_phase, Allocator* alloc) {
+    const usize height = img.rows();
+    const usize width = img.cols();
+    const usize k_cnt = wavelengths.size();
+    if (img.empty() || k_cnt == 0u || orientations.size() != k_cnt || sfbs.size() != k_cnt ||
+        aspects.size() != k_cnt || out_mag.extent(0) != height || out_mag.extent(1) != width ||
+        out_mag.extent(2) != k_cnt) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    const bool want_phase = (out_phase.extent(0) == height && out_phase.extent(1) == width &&
+                             out_phase.extent(2) == k_cnt);
+    const usize hw = height * width;
+    ArenaTemp scratch = get_scratch(alloc);
+    Array<f64> dummy_phase(want_phase ? 0u : hw, 0.0, scratch.allocator());
+    for (usize k = 0; k < k_cnt; ++k) {
+        f64* mag_ptr = out_mag.data() + k * hw;
+        f64* phs_ptr = want_phase ? (out_phase.data() + k * hw) : dummy_phase.data();
+        KEEL_TRY(imgaborfilt_2d(
+            img, wavelengths[k], orientations[k], sfbs[k], aspects[k],
+            MutMatRef<f64>(MutArrayRef<f64>(mag_ptr, hw), height, width),
+            MutMatRef<f64>(MutArrayRef<f64>(phs_ptr, hw), height, width),
+            scratch.allocator()));
     }
     return Error::ok();
 }
@@ -2176,41 +2990,34 @@ Result<f64> imnlmfilt_2d(MatRef<f64> img, f64 dos, i32 swsize, i32 cwsize, MutMa
         for (usize r = 0; r < height; ++r) {
             const usize pr = r + pad_u;
             const usize pc = c + pad_u;
+            const f64 ic = img_col_major[c * height + r];
             f64 sum_w = 0.0;
-            f64 sum_wi = 0.0;
-            f64 max_w = 0.0;
+            f64 sum_w_delta = 0.0;
 
             for (i32 dc = -sh; dc <= sh; ++dc) {
                 for (i32 dr = -sh; dr <= sh; ++dr) {
-                    if (dr == 0 && dc == 0) {
-                        continue;
-                    }
                     const usize qr = as<usize>(as<i64>(pr) + as<i64>(dr));
                     const usize qc = as<usize>(as<i64>(pc) + as<i64>(dc));
                     f64 d2 = 0.0;
-                    for (i32 ac = -ch; ac <= ch; ++ac) {
-                        const usize p_col = as<usize>(as<i64>(pc) + as<i64>(ac)) * mp;
-                        const usize q_col = as<usize>(as<i64>(qc) + as<i64>(ac)) * mp;
-                        for (i32 ar = -ch; ar <= ch; ++ar) {
-                            const f64 a = padded[p_col + as<usize>(as<i64>(pr) + as<i64>(ar))];
-                            const f64 b = padded[q_col + as<usize>(as<i64>(qr) + as<i64>(ar))];
-                            const f64 diff = a - b;
-                            d2 += diff * diff;
+                    if (dr != 0 || dc != 0) {
+                        for (i32 ac = -ch; ac <= ch; ++ac) {
+                            const usize p_col = as<usize>(as<i64>(pc) + as<i64>(ac)) * mp;
+                            const usize q_col = as<usize>(as<i64>(qc) + as<i64>(ac)) * mp;
+                            for (i32 ar = -ch; ar <= ch; ++ar) {
+                                const f64 a = padded[p_col + as<usize>(as<i64>(pr) + as<i64>(ar))];
+                                const f64 b = padded[q_col + as<usize>(as<i64>(qr) + as<i64>(ar))];
+                                const f64 diff = a - b;
+                                d2 += diff * diff;
+                            }
                         }
+                        d2 *= inv_cwsq;
                     }
-                    d2 *= inv_cwsq;
-                    const f64 wt = keel::exp(-d2 * inv_h2);
+                    const f64 wt = (dr == 0 && dc == 0) ? 1.0 : keel::exp(-d2 * inv_h2);
                     sum_w += wt;
-                    sum_wi += wt * padded[qc * mp + qr];
-                    if (wt > max_w) {
-                        max_w = wt;
-                    }
+                    sum_w_delta += wt * (padded[qc * mp + qr] - ic);
                 }
             }
-            sum_w += max_w;
-            sum_wi += max_w * img_col_major[c * height + r];
-            out_col_major[c * height + r] =
-                (sum_w > 0.0) ? (sum_wi / sum_w) : img_col_major[c * height + r];
+            out_col_major[c * height + r] = (sum_w > 0.0) ? (ic + sum_w_delta / sum_w) : ic;
         }
     }
     return h_val;

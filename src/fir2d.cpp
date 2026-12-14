@@ -136,6 +136,126 @@ Error fsamp2(MatRef<c64> hd, MutMatRef<c64> out, Allocator* alloc) {
     return Error::ok();
 }
 
+namespace {
+
+inline f64 c64_abs2(c64 z) noexcept {
+    return z.real() * z.real() + z.imag() * z.imag();
+}
+
+inline c64 c64_conj(c64 z) noexcept {
+    return c64(z.real(), -z.imag());
+}
+
+void solve_complex_linear(Array<c64>& mat, Array<c64>& rhs, usize n) noexcept {
+    // Gaussian elimination with partial pivoting (n x n row-major).
+    for (usize k = 0; k < n; ++k) {
+        usize piv = k;
+        f64 best = c64_abs2(mat[k * n + k]);
+        for (usize i = k + 1; i < n; ++i) {
+            const f64 v = c64_abs2(mat[i * n + k]);
+            if (v > best) {
+                best = v;
+                piv = i;
+            }
+        }
+        if (piv != k) {
+            for (usize j = k; j < n; ++j) {
+                const c64 tmp = mat[k * n + j];
+                mat[k * n + j] = mat[piv * n + j];
+                mat[piv * n + j] = tmp;
+            }
+            const c64 tr = rhs[k];
+            rhs[k] = rhs[piv];
+            rhs[piv] = tr;
+        }
+        const c64 diag = mat[k * n + k];
+        if (c64_abs2(diag) <= 1e-30) {
+            mat[k * n + k] = c64(1.0, 0.0);
+            rhs[k] = c64(0.0, 0.0);
+            continue;
+        }
+        for (usize i = k + 1; i < n; ++i) {
+            const c64 factor = mat[i * n + k] / diag;
+            mat[i * n + k] = c64(0.0, 0.0);
+            for (usize j = k + 1; j < n; ++j) {
+                mat[i * n + j] = mat[i * n + j] - factor * mat[k * n + j];
+            }
+            rhs[i] = rhs[i] - factor * rhs[k];
+        }
+    }
+    for (usize ii = n; ii > 0; --ii) {
+        const usize i = ii - 1;
+        c64 sum = rhs[i];
+        for (usize j = i + 1; j < n; ++j) {
+            sum = sum - mat[i * n + j] * rhs[j];
+        }
+        rhs[i] = (c64_abs2(mat[i * n + i]) > 1e-30) ? (sum / mat[i * n + i]) : c64(0.0, 0.0);
+    }
+}
+
+} // namespace
+
+Error fsamp2_grid(ArrayRef<f64> f1, ArrayRef<f64> f2, ArrayRef<c64> hd,
+                  usize m_out, usize n_out, MutMatRef<c64> out, Allocator* alloc) {
+    const usize p_cnt = f1.size();
+    const usize q_cnt = m_out * n_out;
+    if (p_cnt == 0u || q_cnt == 0u || f2.size() != p_cnt || hd.size() != p_cnt ||
+        out.rows() != m_out || out.cols() != n_out) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Allocator* a = scratch.allocator();
+    Array<f64> n1(q_cnt, 0.0, a);
+    Array<f64> n2(q_cnt, 0.0, a);
+    const f64 r_off = as<f64>(m_out / 2u);
+    const f64 c_off = as<f64>(n_out / 2u);
+    for (usize c = 0; c < n_out; ++c) {
+        for (usize r = 0; r < m_out; ++r) {
+            const usize q = c * m_out + r;
+            n1[q] = as<f64>(c) - c_off;
+            n2[q] = as<f64>(r) - r_off;
+        }
+    }
+
+    Array<c64> sys(p_cnt * q_cnt, c64(0.0, 0.0), a);
+    for (usize p = 0; p < p_cnt; ++p) {
+        for (usize q = 0; q < q_cnt; ++q) {
+            const f64 ang = -kPi * (f1[p] * n1[q] + f2[p] * n2[q]);
+            sys[p * q_cnt + q] = c64(keel::cos(ang), keel::sin(ang));
+        }
+    }
+
+    Array<c64> rhs(q_cnt, c64(0.0, 0.0), a);
+    if (p_cnt == q_cnt) {
+        for (usize i = 0; i < q_cnt; ++i) rhs[i] = hd[i];
+        solve_complex_linear(sys, rhs, q_cnt);
+    } else {
+        Array<c64> norm_mat(q_cnt * q_cnt, c64(0.0, 0.0), a);
+        for (usize i = 0; i < q_cnt; ++i) {
+            for (usize j = 0; j < q_cnt; ++j) {
+                c64 sum(0.0, 0.0);
+                for (usize p = 0; p < p_cnt; ++p) {
+                    sum = sum + c64_conj(sys[p * q_cnt + i]) * sys[p * q_cnt + j];
+                }
+                norm_mat[i * q_cnt + j] = sum;
+            }
+            c64 rsum(0.0, 0.0);
+            for (usize p = 0; p < p_cnt; ++p) {
+                rsum = rsum + c64_conj(sys[p * q_cnt + i]) * hd[p];
+            }
+            rhs[i] = rsum;
+        }
+        solve_complex_linear(norm_mat, rhs, q_cnt);
+    }
+
+    c64* dst = out.data();
+    for (usize q = 0; q < q_cnt; ++q) {
+        dst[q] = rhs[q];
+    }
+    return Error::ok();
+}
+
 Result<Kernel2D> ftrans2(ArrayRef<f64> b, MatRef<f64> t, Allocator* alloc) {
     const usize len = b.size();
     if (len == 0 || (len % 2) == 0) return ErrorCode::InvalidArgument;

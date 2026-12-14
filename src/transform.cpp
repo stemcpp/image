@@ -284,6 +284,35 @@ Error integral_image_2d(MatRef<f64> in, MutMatRef<f64> out_sat) noexcept {
     return Error::ok();
 }
 
+Error integral_image_2d_rotated(MatRef<f64> in, MutMatRef<f64> out_rsat) noexcept {
+    if (in.empty()) return Error{ErrorCode::InvalidArgument, 0};
+    const usize height = in.rows();
+    const usize width = in.cols();
+    const usize h1 = height + 1;
+    const usize w2 = width + 2;
+    if (out_rsat.rows() != h1 || out_rsat.cols() != w2) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    const f64* in_cm = in.data();
+    MutArrayRef<f64> out_cm(out_rsat.data(), out_rsat.size());
+    fill(out_cm.begin(), out_cm.end(), 0.0);
+    auto j = [&](usize r, usize c) noexcept -> f64& { return out_cm[c * h1 + r]; };
+    auto ix = [&](usize r, usize c) noexcept -> f64 { return in_cm[c * height + r]; };
+
+    for (usize c = 1; c <= width; ++c) {
+        j(1, c) = ix(0, c - 1);
+    }
+    for (usize r = 2; r <= height; ++r) {
+        j(r, 0) = j(r - 1, 1);
+        for (usize c = 1; c <= width; ++c) {
+            j(r, c) = j(r - 1, c - 1) + j(r - 1, c + 1) - j(r - 2, c) +
+                      ix(r - 1, c - 1) + ix(r - 2, c - 1);
+        }
+        j(r, width + 1) = j(r - 1, width);
+    }
+    return Error::ok();
+}
+
 Error integral_image_3d(VolRef<f64> in, MutVolRef<f64> out_sat) noexcept {
     if (in.empty()) return Error{ErrorCode::InvalidArgument, 0};
     const usize height = in.extent(0);
@@ -1050,6 +1079,88 @@ Result<f64> deconvreg_2d(MatRef<f64> img, MatRef<f64> psf, f64 noise_power, f64 
         out_col_major[i] = jc[i].re;
     }
     return lagra;
+}
+
+RadonOutputInfo radon_output_info(usize rows, usize cols, usize requested_n) noexcept {
+    RadonOutputInfo info{};
+    if (rows == 0u || cols == 0u) return info;
+    if (requested_n > 0u) {
+        info.num_bins = requested_n;
+        info.r_first = -as<i32>((requested_n - 1u) / 2u);
+        return info;
+    }
+    const usize y_origin = (rows - 1u) / 2u;
+    const usize x_origin = (cols - 1u) / 2u;
+    const f64 t1 = as<f64>(rows - 1u - y_origin);
+    const f64 t2 = as<f64>(cols - 1u - x_origin);
+    const i32 r_last = as<i32>(keel::ceil(keel::sqrt(t1 * t1 + t2 * t2))) + 1;
+    info.r_first = -r_last;
+    info.num_bins = as<usize>(2 * r_last + 1);
+    return info;
+}
+
+Error radon_2d(MatRef<f64> img, ArrayRef<f64> theta_deg, usize requested_n, MutMatRef<f64> out_r,
+               MutArrayRef<f64> out_xp) noexcept {
+    if (img.empty() || theta_deg.empty()) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    const usize rows = img.rows();
+    const usize cols = img.cols();
+    const RadonOutputInfo info = radon_output_info(rows, cols, requested_n);
+    const usize nbins = info.num_bins;
+    const usize nangles = theta_deg.size();
+    if (out_r.rows() != nbins || out_r.cols() != nangles ||
+        (!out_xp.empty() && out_xp.size() != nbins)) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+
+    if (!out_xp.empty()) {
+        for (usize i = 0u; i < nbins; ++i) {
+            out_xp[i] = as<f64>(info.r_first + as<i32>(i));
+        }
+    }
+    for (usize i = 0u; i < out_r.size(); ++i) {
+        out_r.data()[i] = 0.0;
+    }
+
+    const f64 y_origin = as<f64>((rows - 1u) / 2u);
+    const f64 x_origin = as<f64>((cols - 1u) / 2u);
+    const f64 r_first_f = as<f64>(info.r_first);
+    const i64 nbins_i = as<i64>(nbins);
+
+    static constexpr f64 kOffsets[2] = {-0.25, 0.25};
+    for (usize k = 0u; k < nangles; ++k) {
+        const f64 rad = theta_deg[k] * (kPi / 180.0);
+        const f64 ct = keel::cos(rad);
+        const f64 st = keel::sin(rad);
+        f64* col_out = out_r.data() + k * nbins;
+
+        for (usize c = 0u; c < cols; ++c) {
+            const f64 x = as<f64>(c) - x_origin;
+            for (usize r = 0u; r < rows; ++r) {
+                const f64 val = img(r, c);
+                if (val == 0.0) continue;
+                const f64 y = y_origin - as<f64>(r);
+                const f64 v4 = 0.25 * val;
+                for (f64 oy : kOffsets) {
+                    const f64 ys = y + oy;
+                    for (f64 ox : kOffsets) {
+                        const f64 xs = x + ox;
+                        const f64 t = xs * ct + ys * st - r_first_f;
+                        const i64 idx = as<i64>(keel::floor(t));
+                        const f64 frac = t - as<f64>(idx);
+                        if (idx >= 0 && idx < nbins_i) {
+                            col_out[as<usize>(idx)] += v4 * (1.0 - frac);
+                        }
+                        if (idx + 1 >= 0 && idx + 1 < nbins_i) {
+                            col_out[as<usize>(idx + 1)] += v4 * frac;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return Error::ok();
 }
 
 } // namespace stem::image

@@ -136,9 +136,13 @@ Error demosaic_mhc(MatRef<f64> mosaic, BayerPattern pattern, f64 max_val, MutMat
             }
 
             const usize idx = as<usize>(r) + as<usize>(c) * height;
-            r_ptr[idx] = clamp_pixel(rv, max_val);
-            g_ptr[idx] = clamp_pixel(gv, max_val);
-            b_ptr[idx] = clamp_pixel(bv, max_val);
+            auto finalize = [max_val](f64 v) noexcept -> f64 {
+                const f64 cl = clamp_pixel(v, max_val);
+                return (max_val > 0.0) ? keel::floor(cl) : cl;
+            };
+            r_ptr[idx] = finalize(rv);
+            g_ptr[idx] = finalize(gv);
+            b_ptr[idx] = finalize(bv);
         }
     }
     return Error::ok();

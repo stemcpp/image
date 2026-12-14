@@ -165,8 +165,9 @@ Result<Color3> illumgray_planar(ArrayRef<f64> r, ArrayRef<f64> g, ArrayRef<f64> 
     return Color3{res[0], res[1], res[2]};
 }
 
-Result<Color3> illumpca_planar(ArrayRef<f64> r, ArrayRef<f64> g, ArrayRef<f64> b, ByteRef mask,
-                               f64 percentage, Allocator* alloc) {
+template <typename Scalar>
+Result<Color3> illumpca_impl(ArrayRef<Scalar> r, ArrayRef<Scalar> g, ArrayRef<Scalar> b,
+                             ByteRef mask, f64 percentage, Allocator* alloc) {
     const usize n = r.size();
     if (n == 0 || g.size() != n || b.size() != n) return ErrorCode::InvalidArgument;
     if (!mask.empty() && mask.size() != n) return ErrorCode::InvalidArgument;
@@ -180,18 +181,18 @@ Result<Color3> illumpca_planar(ArrayRef<f64> r, ArrayRef<f64> g, ArrayRef<f64> b
     rows.reserve(3 * n);
     if (mask.empty()) {
         for (usize i = 0; i < n; ++i) {
-            if (!is_finite(r[i]) || !is_finite(g[i]) || !is_finite(b[i])) continue;
-            rows.push_back(r[i]);
-            rows.push_back(g[i]);
-            rows.push_back(b[i]);
+            if (!is_finite(as<f64>(r[i])) || !is_finite(as<f64>(g[i])) || !is_finite(as<f64>(b[i]))) continue;
+            rows.push_back(as<f64>(r[i]));
+            rows.push_back(as<f64>(g[i]));
+            rows.push_back(as<f64>(b[i]));
         }
     } else {
         for (usize i = 0; i < n; ++i) {
             if (mask[i] == 0) continue;
-            if (!is_finite(r[i]) || !is_finite(g[i]) || !is_finite(b[i])) continue;
-            rows.push_back(r[i]);
-            rows.push_back(g[i]);
-            rows.push_back(b[i]);
+            if (!is_finite(as<f64>(r[i])) || !is_finite(as<f64>(g[i])) || !is_finite(as<f64>(b[i]))) continue;
+            rows.push_back(as<f64>(r[i]));
+            rows.push_back(as<f64>(g[i]));
+            rows.push_back(as<f64>(b[i]));
         }
     }
     const usize m = rows.size() / 3;
@@ -256,37 +257,33 @@ Result<Color3> illumpca_planar(ArrayRef<f64> r, ArrayRef<f64> g, ArrayRef<f64> b
     const usize m_sel = selected.size() / 3;
 
     auto mean_selected = [&]() noexcept -> Color3 {
-        f64 sr = 0.0;
-        f64 sg = 0.0;
-        f64 sb = 0.0;
+        f64 sr = 0.0, sg = 0.0, sb = 0.0;
         for (usize k = 0; k < m_sel; ++k) {
             sr += selected[3 * k + 0];
             sg += selected[3 * k + 1];
             sb += selected[3 * k + 2];
         }
         const f64 inv = 1.0 / as<f64>(m_sel);
-        return Color3{sr * inv, sg * inv, sb * inv};
+        if constexpr (keel::IsSame<Scalar, f32>) {
+            return Color3{as<f64>(as<f32>(sr * inv)), as<f64>(as<f32>(sg * inv)),
+                          as<f64>(as<f32>(sb * inv))};
+        } else {
+            return Color3{sr * inv, sg * inv, sb * inv};
+        }
     };
 
-    if (m_sel < 2) {
-        return mean_selected();
-    }
+    if (m_sel < 2) return mean_selected();
 
     Sym3 cov{0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
     for (usize k = 0; k < m_sel; ++k) {
         const f64 cr = selected[3 * k + 0];
         const f64 cg = selected[3 * k + 1];
         const f64 cb = selected[3 * k + 2];
-        cov.m00 += cr * cr;
-        cov.m01 += cr * cg;
-        cov.m02 += cr * cb;
-        cov.m11 += cg * cg;
-        cov.m12 += cg * cb;
-        cov.m22 += cb * cb;
+        cov.m00 += cr * cr; cov.m01 += cr * cg; cov.m02 += cr * cb;
+        cov.m11 += cg * cg; cov.m12 += cg * cb; cov.m22 += cb * cb;
     }
 
-    f64 evals[3]{};
-    f64 evecs[9]{};
+    f64 evals[3]{}, evecs[9]{};
     jacobi_eigen_3x3(cov, evals, evecs);
 
     usize order[3] = {0, 1, 2};
@@ -300,34 +297,42 @@ Result<Color3> illumpca_planar(ArrayRef<f64> r, ArrayRef<f64> g, ArrayRef<f64> b
         f64 max_abs = keel::abs(evecs[0 + 3 * order[c]]);
         for (i32 row = 1; row < 3; ++row) {
             const f64 v = keel::abs(evecs[row + 3 * order[c]]);
-            if (v > max_abs) {
-                max_abs = v;
-                max_row = row;
-            }
+            if (v > max_abs) { max_abs = v; max_row = row; }
         }
-        if (max_row != c || max_abs < 0.9999) {
-            v_is_identity = false;
-            break;
-        }
+        if (max_row != c || max_abs < 0.9999) { v_is_identity = false; break; }
     }
-    if (v_is_identity) {
-        return mean_selected();
-    }
+    if (v_is_identity) return mean_selected();
 
     const f64 s0 = keel::sqrt(max(0.0, evals[order[0]]));
     const f64 s1 = keel::sqrt(max(0.0, evals[order[1]]));
     const f64 s2 = keel::sqrt(max(0.0, evals[order[2]]));
     const f64 eps10 = 10.0 * Limits<f64>::kEpsilon;
-    if ((s0 - s1) <= eps10 && (s0 - s2) <= eps10) {
-        return mean_selected();
-    }
+    if ((s0 - s1) <= eps10 && (s0 - s2) <= eps10) return mean_selected();
 
     const usize col = order[0];
-    return Color3{
-        keel::abs(evecs[0 + 3 * col]),
-        keel::abs(evecs[1 + 3 * col]),
-        keel::abs(evecs[2 + 3 * col]),
-    };
+    if constexpr (keel::IsSame<Scalar, f32>) {
+        return Color3{
+            as<f64>(as<f32>(keel::abs(evecs[0 + 3 * col]))),
+            as<f64>(as<f32>(keel::abs(evecs[1 + 3 * col]))),
+            as<f64>(as<f32>(keel::abs(evecs[2 + 3 * col]))),
+        };
+    } else {
+        return Color3{
+            keel::abs(evecs[0 + 3 * col]),
+            keel::abs(evecs[1 + 3 * col]),
+            keel::abs(evecs[2 + 3 * col]),
+        };
+    }
+}
+
+Result<Color3> illumpca_planar(ArrayRef<f64> r, ArrayRef<f64> g, ArrayRef<f64> b, ByteRef mask,
+                               f64 percentage, Allocator* alloc) {
+    return illumpca_impl<f64>(r, g, b, mask, percentage, alloc);
+}
+
+Result<Color3> illumpca_planar_f32(ArrayRef<f32> r, ArrayRef<f32> g, ArrayRef<f32> b, ByteRef mask,
+                                   f64 percentage, Allocator* alloc) {
+    return illumpca_impl<f32>(r, g, b, mask, percentage, alloc);
 }
 
 f64 delta_e_94(Color3 lab1, Color3 lab2, f64 kL, f64 kC, f64 kH, f64 K1, f64 K2) noexcept {

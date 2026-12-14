@@ -458,6 +458,7 @@ bool is_known_regionprop_name(StringRef name) noexcept {
     static constexpr const char* kKnown[] = {
         "all", "basic",
         "area", "centroid", "boundingbox", "perimeter",
+        "filledarea", "eulernumber",
         "majoraxislength", "minoraxislength", "eccentricity", "orientation",
         "equivdiameter", "extent", "pixelidxlist", "pixellist",
         "meanintensity", "maxintensity", "minintensity",

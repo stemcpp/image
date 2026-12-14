@@ -167,6 +167,28 @@ void imapplymatrix_complex(MatRef<c64> m, ArrayRef<c64> x_planar, usize plane,
     }
 }
 
+void imapplymatrix_add_bias(MutArrayRef<f64> out_planar, usize mrows, usize plane,
+                            ArrayRef<f64> bias) noexcept {
+    if (mrows == 0u || plane == 0u || bias.empty() || out_planar.size() < mrows * plane) return;
+    const bool scalar = (bias.size() == 1u);
+    for (usize r = 0u; r < mrows; ++r) {
+        const f64 b = scalar ? bias[0] : bias[r];
+        const usize off = r * plane;
+        for (usize i = 0u; i < plane; ++i) out_planar[off + i] += b;
+    }
+}
+
+void imapplymatrix_add_bias_complex(MutArrayRef<c64> out_planar, usize mrows, usize plane,
+                                    ArrayRef<c64> bias) noexcept {
+    if (mrows == 0u || plane == 0u || bias.empty() || out_planar.size() < mrows * plane) return;
+    const bool scalar = (bias.size() == 1u);
+    for (usize r = 0u; r < mrows; ++r) {
+        const c64 b = scalar ? bias[0] : bias[r];
+        const usize off = r * plane;
+        for (usize i = 0u; i < plane; ++i) out_planar[off + i] += b;
+    }
+}
+
 void to_unit_f32(ArrayRef<f64> in, f64 scale, f64 offset, bool clamp_01,
                  MutArrayRef<f32> out) noexcept {
     const usize n = (in.size() < out.size()) ? in.size() : out.size();

@@ -89,6 +89,78 @@ void dt_1d_parabolic(ArrayRef<f64> f, MutArrayRef<f64> d, MutArrayRef<i64> v,
     }
 }
 
+void dt_1d_parabolic_idx(ArrayRef<f64> f, ArrayRef<u32> in_idx, MutArrayRef<f64> d,
+                         MutArrayRef<u32> out_idx, MutArrayRef<i64> v,
+                         MutArrayRef<f64> z) noexcept {
+    const usize n = f.size();
+    if (n == 0) {
+        return;
+    }
+    const f64 inf = Limits<f64>::infinity();
+    usize first = 0;
+    while (first < n && is_inf(f[first])) {
+        ++first;
+    }
+    if (first == n) {
+        for (usize q = 0; q < n; ++q) {
+            d[q] = inf;
+            out_idx[q] = u32{0};
+        }
+        return;
+    }
+    i64 k = 0;
+    v[0] = as<i64>(first);
+    z[0] = -inf;
+    z[1] = inf;
+    for (i64 q = as<i64>(first) + 1; q < as<i64>(n); ++q) {
+        const f64 fq = f[as<usize>(q)];
+        if (is_inf(fq)) {
+            continue;
+        }
+        const f64 dq = as<f64>(q);
+        f64 s = 0.0;
+        for (;;) {
+            const i64 vk = v[as<usize>(k)];
+            const f64 fv = f[as<usize>(vk)];
+            const f64 dv = as<f64>(vk);
+            s = ((fq + dq * dq) - (fv + dv * dv)) / (2.0 * (dq - dv));
+            if (s <= z[as<usize>(k)] && k > 0) {
+                --k;
+            } else {
+                if (s <= z[as<usize>(k)]) {
+                    --k;
+                    break;
+                }
+                break;
+            }
+        }
+        ++k;
+        v[as<usize>(k)] = q;
+        z[as<usize>(k)] = s;
+        z[as<usize>(k) + 1] = inf;
+    }
+    i64 kk = 0;
+    for (i64 q = 0; q < as<i64>(n); ++q) {
+        while (kk < k && z[as<usize>(kk) + 1] < as<f64>(q) + 1e-9) {
+            const f64 dc = as<f64>(q - v[as<usize>(kk)]);
+            const f64 dn = as<f64>(q - v[as<usize>(kk) + 1]);
+            const f64 val_c = dc * dc + f[as<usize>(v[as<usize>(kk)])];
+            const f64 val_n = dn * dn + f[as<usize>(v[as<usize>(kk) + 1])];
+            if (val_n < val_c) {
+                ++kk;
+            } else if (z[as<usize>(kk) + 1] <= as<f64>(q) - 1e-9) {
+                ++kk;
+            } else {
+                break;
+            }
+        }
+        const i64 best_v = v[as<usize>(kk)];
+        const f64 dx = as<f64>(q - best_v);
+        d[as<usize>(q)] = dx * dx + f[as<usize>(best_v)];
+        out_idx[as<usize>(q)] = in_idx[as<usize>(best_v)];
+    }
+}
+
 using BwRun = BwColumnRun;
 using ColumnRuns = BwColumnRunsResult;
 
@@ -1044,6 +1116,269 @@ Error bwdist_euclidean_2d(MatRef<u8> bw, MutMatRef<f64> out_dist, Allocator* all
     return Error::ok();
 }
 
+Result<f64> bwarea_2d(MatRef<u8> bw) noexcept {
+    if (bw.empty()) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize height = bw.rows();
+    const usize width = bw.cols();
+    const u8* bp = bw.data();
+    static constexpr i32 kPrattLut[16] = {0, 2, 2, 4, 2, 4, 6, 7, 2, 6, 4, 7, 4, 7, 7, 8};
+    const i32 m = as<i32>(height);
+    const i32 n = as<i32>(width);
+    auto get = [&](i32 r, i32 c) noexcept -> i32 {
+        if (r < 0 || c < 0 || r >= m || c >= n) return 0;
+        return bp[as<usize>(c) * height + as<usize>(r)] ? 1 : 0;
+    };
+    i64 sum = 0;
+    for (i32 r = 0; r <= m; ++r) {
+        for (i32 c = 0; c <= n; ++c) {
+            const i32 idx = get(r - 1, c - 1) + 2 * get(r, c - 1) + 4 * get(r - 1, c) + 8 * get(r, c);
+            sum += kPrattLut[idx];
+        }
+    }
+    return as<f64>(sum) / 8.0;
+}
+
+Error bwperim_3d(VolRef<u8> bw, i32 conn, MutVolRef<u8> out) noexcept {
+    const usize H = bw.extent(0), W = bw.extent(1), D = bw.extent(2);
+    if (bw.empty() || out.extent(0) != H || out.extent(1) != W || out.extent(2) != D) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    if (conn != 6 && conn != 18) conn = 26;
+    const i32 max_dist = (conn == 6) ? 1 : ((conn == 18) ? 2 : 3);
+    const u8* bp = bw.data();
+    u8* op = out.data();
+    const i32 hi = as<i32>(H), wi = as<i32>(W), di = as<i32>(D);
+    const usize hw = H * W;
+
+    for (i32 p = 0; p < di; ++p) {
+        for (i32 c = 0; c < wi; ++c) {
+            for (i32 r = 0; r < hi; ++r) {
+                const usize idx = as<usize>(p) * hw + as<usize>(c) * H + as<usize>(r);
+                if (!bp[idx]) {
+                    op[idx] = u8{0};
+                    continue;
+                }
+                bool boundary = false;
+                for (i32 dp = -1; dp <= 1 && !boundary; ++dp) {
+                    for (i32 dc = -1; dc <= 1 && !boundary; ++dc) {
+                        for (i32 dr = -1; dr <= 1 && !boundary; ++dr) {
+                            if (dr == 0 && dc == 0 && dp == 0) continue;
+                            if (abs(dr) + abs(dc) + abs(dp) > max_dist) continue;
+                            const i32 rr = r + dr, cc = c + dc, pp = p + dp;
+                            if (rr < 0 || rr >= hi || cc < 0 || cc >= wi || pp < 0 || pp >= di ||
+                                !bp[as<usize>(pp) * hw + as<usize>(cc) * H + as<usize>(rr)]) {
+                                boundary = true;
+                            }
+                        }
+                    }
+                }
+                op[idx] = boundary ? u8{1} : u8{0};
+            }
+        }
+    }
+    return Error::ok();
+}
+
+Error bwareaopen_3d(VolRef<u8> bw, i32 min_area, i32 conn, MutVolRef<u8> out, Allocator* alloc) {
+    const usize H = bw.extent(0), W = bw.extent(1), D = bw.extent(2);
+    const usize total = H * W * D;
+    if (bw.empty() || out.extent(0) != H || out.extent(1) != W || out.extent(2) != D) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    if (conn != 6 && conn != 18) conn = 26;
+    if (min_area < 1) {
+        const u8* bp = bw.data();
+        u8* op = out.data();
+        for (usize i = 0; i < total; ++i) op[i] = bp[i] ? u8{1} : u8{0};
+        return Error::ok();
+    }
+    ArenaTemp scratch = get_scratch(alloc);
+    Allocator* a = scratch.allocator();
+    Array<i32> labels(total, 0, a);
+    KEEL_TRY_ASSIGN(const i32 kmax,
+                    bwlabel_3d(bw, conn, MutVolRef<i32>(labels.as_mut_ref(), H, W, D), a));
+    u8* op = out.data();
+    fill(op, op + total, u8{0});
+    if (kmax == 0) return Error::ok();
+    Array<i32> counts(as<usize>(kmax) + 1, 0, a);
+    for (usize i = 0; i < total; ++i) {
+        if (labels[i] > 0) counts[as<usize>(labels[i])] += 1;
+    }
+    for (usize i = 0; i < total; ++i) {
+        const i32 lbl = labels[i];
+        if (lbl > 0 && counts[as<usize>(lbl)] >= min_area) op[i] = u8{1};
+    }
+    return Error::ok();
+}
+
+Error bwdist_euclidean_3d(VolRef<u8> bw, MutVolRef<f64> out_dist, Allocator* alloc) {
+    const usize H = bw.extent(0), W = bw.extent(1), D = bw.extent(2);
+    const usize total = H * W * D;
+    if (bw.empty() || out_dist.extent(0) != H || out_dist.extent(1) != W ||
+        out_dist.extent(2) != D) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    ArenaTemp scratch = get_scratch(alloc);
+    Allocator* a = scratch.allocator();
+    const f64 inf = Limits<f64>::infinity();
+    const usize max_dim = max(H, max(W, D));
+    const usize hw = H * W;
+    const u8* bp = bw.data();
+    f64* dp = out_dist.data();
+
+    Array<f64> tmp1(total, inf, a);
+    // Pass 1: along rows r for each (p, c)
+    const i64 inf_steps = as<i64>(H + 1);
+    for (usize p = 0; p < D; ++p) {
+        for (usize c = 0; c < W; ++c) {
+            const usize off = p * hw + c * H;
+            i64 dist = inf_steps;
+            for (usize r = 0; r < H; ++r) {
+                dist = (bp[off + r] != u8{0}) ? i64{0} : (dist + i64{1});
+                tmp1[off + r] = (dist >= inf_steps) ? inf : as<f64>(dist);
+            }
+            dist = inf_steps;
+            for (usize r = H; r-- > 0;) {
+                dist = (bp[off + r] != u8{0}) ? i64{0} : (dist + i64{1});
+                const f64 bd = as<f64>(dist);
+                if (dist < inf_steps && bd < tmp1[off + r]) tmp1[off + r] = bd;
+                const f64 best = tmp1[off + r];
+                tmp1[off + r] = is_inf(best) ? inf : (best * best);
+            }
+        }
+    }
+
+    Array<f64> line_in(max_dim, a);
+    Array<f64> line_out(max_dim, a);
+    Array<i64> vbuf(max_dim, a);
+    Array<f64> zbuf(max_dim + 1, a);
+
+    // Pass 2: along cols c for each (p, r) -> write to dp
+    for (usize p = 0; p < D; ++p) {
+        for (usize r = 0; r < H; ++r) {
+            for (usize c = 0; c < W; ++c) line_in[c] = tmp1[p * hw + c * H + r];
+            dt_1d_parabolic(ArrayRef<f64>(line_in.data(), W), MutArrayRef<f64>(line_out.data(), W),
+                            MutArrayRef<i64>(vbuf.data(), W), MutArrayRef<f64>(zbuf.data(), W + 1));
+            for (usize c = 0; c < W; ++c) dp[p * hw + c * H + r] = line_out[c];
+        }
+    }
+
+    // Pass 3: along pages p for each (c, r) -> sqrt to dp
+    for (usize c = 0; c < W; ++c) {
+        for (usize r = 0; r < H; ++r) {
+            for (usize p = 0; p < D; ++p) line_in[p] = dp[p * hw + c * H + r];
+            dt_1d_parabolic(ArrayRef<f64>(line_in.data(), D), MutArrayRef<f64>(line_out.data(), D),
+                            MutArrayRef<i64>(vbuf.data(), D), MutArrayRef<f64>(zbuf.data(), D + 1));
+            for (usize p = 0; p < D; ++p) {
+                const f64 sq = line_out[p];
+                dp[p * hw + c * H + r] = is_inf(sq) ? inf : keel::sqrt(sq);
+            }
+        }
+    }
+    return Error::ok();
+}
+
+Error bwdist_idx_3d(VolRef<u8> bw, MutVolRef<u32> out_idx, Allocator* alloc) {
+    const usize H = bw.extent(0), W = bw.extent(1), D = bw.extent(2);
+    const usize total = H * W * D;
+    if (bw.empty() || out_idx.extent(0) != H || out_idx.extent(1) != W ||
+        out_idx.extent(2) != D) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    ArenaTemp scratch = get_scratch(alloc);
+    Allocator* a = scratch.allocator();
+    const f64 inf = Limits<f64>::infinity();
+    const usize max_dim = max(H, max(W, D));
+    const usize hw = H * W;
+    const u8* bp = bw.data();
+    u32* ip = out_idx.data();
+
+    Array<f64> d1(total, inf, a);
+    Array<f64> d2(total, inf, a);
+    Array<u32> idx1(total, u32{0}, a);
+
+    const i64 inf_steps = as<i64>(H + 1);
+    for (usize p = 0; p < D; ++p) {
+        for (usize c = 0; c < W; ++c) {
+            const usize off = p * hw + c * H;
+            i64 dist = inf_steps;
+            u32 cur_idx = u32{0};
+            for (usize r = 0; r < H; ++r) {
+                if (bp[off + r] != u8{0}) {
+                    dist = 0;
+                    cur_idx = as<u32>(off + r + 1);
+                } else {
+                    dist += 1;
+                }
+                d1[off + r] = (dist >= inf_steps) ? inf : as<f64>(dist);
+                idx1[off + r] = cur_idx;
+            }
+            dist = inf_steps;
+            cur_idx = u32{0};
+            for (usize r = H; r-- > 0;) {
+                if (bp[off + r] != u8{0}) {
+                    dist = 0;
+                    cur_idx = as<u32>(off + r + 1);
+                } else {
+                    dist += 1;
+                }
+                const f64 bd = as<f64>(dist);
+                // Strictly `<`: on tie, keep smaller r (forward pass linear index).
+                if (dist < inf_steps && bd < d1[off + r]) {
+                    d1[off + r] = bd;
+                    idx1[off + r] = cur_idx;
+                }
+                const f64 best = d1[off + r];
+                d1[off + r] = is_inf(best) ? inf : (best * best);
+            }
+        }
+    }
+
+    Array<f64> f_in(max_dim, a), d_out(max_dim, a);
+    Array<u32> idx_in(max_dim, a), idx_out(max_dim, a);
+    Array<i64> vbuf(max_dim, a);
+    Array<f64> zbuf(max_dim + 1, a);
+
+    // Pass 2: along cols c
+    for (usize p = 0; p < D; ++p) {
+        for (usize r = 0; r < H; ++r) {
+            for (usize c = 0; c < W; ++c) {
+                const usize pos = p * hw + c * H + r;
+                f_in[c] = d1[pos];
+                idx_in[c] = idx1[pos];
+            }
+            dt_1d_parabolic_idx(ArrayRef<f64>(f_in.data(), W), ArrayRef<u32>(idx_in.data(), W),
+                                MutArrayRef<f64>(d_out.data(), W), MutArrayRef<u32>(idx_out.data(), W),
+                                MutArrayRef<i64>(vbuf.data(), W), MutArrayRef<f64>(zbuf.data(), W + 1));
+            for (usize c = 0; c < W; ++c) {
+                const usize pos = p * hw + c * H + r;
+                d2[pos] = d_out[c];
+                ip[pos] = idx_out[c];
+            }
+        }
+    }
+
+    // Pass 3: along pages p -> write final 1-based idx into ip
+    for (usize c = 0; c < W; ++c) {
+        for (usize r = 0; r < H; ++r) {
+            for (usize p = 0; p < D; ++p) {
+                const usize pos = p * hw + c * H + r;
+                f_in[p] = d2[pos];
+                idx_in[p] = ip[pos];
+            }
+            dt_1d_parabolic_idx(ArrayRef<f64>(f_in.data(), D), ArrayRef<u32>(idx_in.data(), D),
+                                MutArrayRef<f64>(d_out.data(), D), MutArrayRef<u32>(idx_out.data(), D),
+                                MutArrayRef<i64>(vbuf.data(), D), MutArrayRef<f64>(zbuf.data(), D + 1));
+            for (usize p = 0; p < D; ++p) {
+                ip[p * hw + c * H + r] = idx_out[p];
+            }
+        }
+    }
+    return Error::ok();
+}
+
 Result<BoundariesResult> bwboundaries_2d(MatRef<u8> bw, i32 conn, MutMatRef<i32> out_labels,
                                          Allocator* alloc) {
     const usize height = bw.rows();
@@ -1146,6 +1481,171 @@ Result<BoundariesResult> bwboundaries_2d(MatRef<u8> bw, i32 conn, MutMatRef<i32>
     return res;
 }
 
+namespace {
+
+void trace_label_components_cw(MatRef<i32> labels, i32 num_labels, i32 conn,
+                               Array<BoundaryPoint>& points, Array<usize>& offsets,
+                               Array<i32>& out_start_r, Array<i32>& out_start_c,
+                               Allocator* scratch_alloc) {
+    if (num_labels <= 0) return;
+    const usize height = labels.rows();
+    const usize width = labels.cols();
+    const usize total = height * width;
+    const i32 h = as<i32>(height);
+    const i32 w = as<i32>(width);
+    const i32* lp = labels.data();
+    out_start_r.assign(as<usize>(num_labels) + 1, i32{-1});
+    out_start_c.assign(as<usize>(num_labels) + 1, i32{-1});
+
+    i32 remaining = num_labels;
+    for (i32 r = 0; r < h && remaining > 0; ++r) {
+        for (i32 c = 0; c < w; ++c) {
+            const i32 lab = lp[as<usize>(c) * height + as<usize>(r)];
+            if (lab > 0 && lab <= num_labels && out_start_r[as<usize>(lab)] < 0) {
+                out_start_r[as<usize>(lab)] = r;
+                out_start_c[as<usize>(lab)] = c;
+                --remaining;
+            }
+        }
+    }
+
+    static constexpr i32 kDr[8] = {0, 1, 1, 1, 0, -1, -1, -1};
+    static constexpr i32 kDc[8] = {1, 1, 0, -1, -1, -1, 0, 1};
+    auto is_fg = [&](i32 r, i32 c, i32 target) noexcept -> bool {
+        if (r < 0 || r >= h || c < 0 || c >= w) return false;
+        return lp[as<usize>(c) * height + as<usize>(r)] == target;
+    };
+
+    const usize cap = total * 4;
+    for (i32 lab = 1; lab <= num_labels; ++lab) {
+        const i32 r0 = out_start_r[as<usize>(lab)];
+        const i32 c0 = out_start_c[as<usize>(lab)];
+        if (r0 < 0) {
+            offsets.push_back(points.size());
+            continue;
+        }
+        points.push_back(BoundaryPoint{as<i64>(r0), as<i64>(c0)});
+        bool has_nb = false;
+        for (i32 d = 0; d < 8; ++d) {
+            if (conn == 4 && (d & 1)) continue;
+            if (is_fg(r0 + kDr[d], c0 + kDc[d], lab)) {
+                has_nb = true;
+                break;
+            }
+        }
+        if (!has_nb) {
+            offsets.push_back(points.size());
+            continue;
+        }
+        i32 prev_dir = (conn == 8) ? 7 : 6;
+        i32 cur_r = r0, cur_c = c0;
+        usize iter = 0;
+        while (iter++ < cap) {
+            i32 found = -1;
+            for (i32 step = 1; step <= 8; ++step) {
+                const i32 d = (prev_dir + step) % 8;
+                if (conn == 4 && (d & 1)) continue;
+                if (is_fg(cur_r + kDr[d], cur_c + kDc[d], lab)) {
+                    found = d;
+                    break;
+                }
+            }
+            if (found < 0) break;
+            const i32 nr = cur_r + kDr[found];
+            const i32 nc = cur_c + kDc[found];
+            prev_dir = (found + 4) % 8;
+            points.push_back(BoundaryPoint{as<i64>(nr), as<i64>(nc)});
+            if (nr == r0 && nc == c0) break;
+            cur_r = nr;
+            cur_c = nc;
+        }
+        offsets.push_back(points.size());
+    }
+    keel::discard(scratch_alloc);
+}
+
+} // namespace
+
+Result<BoundariesHolesResult> bwboundaries_holes_2d(
+    MatRef<u8> bw, i32 conn, bool include_holes, MutMatRef<i32> out_labels, Allocator* alloc) {
+    const usize height = bw.rows(), width = bw.cols(), total = height * width;
+    if (bw.empty() || out_labels.rows() != height || out_labels.cols() != width) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (conn != 4) conn = 8;
+
+    BoundariesHolesResult res(alloc);
+    res.offsets.push_back(0);
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Allocator* a = scratch.allocator();
+
+    Array<i32> l_obj(total, 0, a);
+    KEEL_TRY_ASSIGN(const i32 n_obj,
+                    bwlabel_2d(bw, conn, MutMatRef<i32>(l_obj.as_mut_ref(), height, width), a));
+    res.num_objects = n_obj;
+    copy_n(l_obj.data(), total, out_labels.data());
+
+    Array<i32> obj_r(a), obj_c(a);
+    trace_label_components_cw(MatRef<i32>(l_obj.as_ref(), height, width), n_obj, conn,
+                              res.points, res.offsets, obj_r, obj_c, a);
+    if (!include_holes || total == 0) {
+        return res;
+    }
+
+    const i32 bg_conn = (conn == 8) ? 4 : 8;
+    Array<u8> filled(total, u8{0}, a);
+    KEEL_TRY(imfill_holes(bw, bg_conn, MutMatRef<u8>(filled.as_mut_ref(), height, width), a));
+    Array<u8> holes_bw(total, u8{0}, a);
+    const u8* bp = bw.data();
+    for (usize i = 0; i < total; ++i) {
+        holes_bw[i] = (filled[i] != u8{0} && bp[i] == u8{0}) ? u8{1} : u8{0};
+    }
+
+    Array<i32> l_holes(total, 0, a);
+    KEEL_TRY_ASSIGN(const i32 n_holes,
+                    bwlabel_2d(MatRef<u8>(holes_bw.as_ref(), height, width), bg_conn,
+                               MutMatRef<i32>(l_holes.as_mut_ref(), height, width), a));
+    res.num_holes = n_holes;
+    if (n_holes == 0) {
+        return res;
+    }
+
+    Array<i32> hole_r(a), hole_c(a);
+    trace_label_components_cw(MatRef<i32>(l_holes.as_ref(), height, width), n_holes, bg_conn,
+                              res.points, res.offsets, hole_r, hole_c, a);
+
+    i32* out_lp = out_labels.data();
+    for (usize i = 0; i < total; ++i) {
+        if (l_holes[i] > 0) {
+            out_lp[i] = n_obj + l_holes[i];
+        }
+    }
+
+    for (i32 h_idx = 1; h_idx <= n_holes; ++h_idx) {
+        const i32 r0 = hole_r[as<usize>(h_idx)];
+        const i32 c0 = hole_c[as<usize>(h_idx)];
+        if (r0 > 0) {
+            const i32 p_obj = l_obj[as<usize>(c0) * height + as<usize>(r0 - 1)];
+            if (p_obj > 0) {
+                res.adj_children_1based.push_back(as<f64>(n_obj + h_idx));
+                res.adj_parents_1based.push_back(as<f64>(p_obj));
+            }
+        }
+    }
+    for (i32 o_idx = 1; o_idx <= n_obj; ++o_idx) {
+        const i32 r0 = obj_r[as<usize>(o_idx)];
+        const i32 c0 = obj_c[as<usize>(o_idx)];
+        if (r0 > 0) {
+            const i32 p_hole = l_holes[as<usize>(c0) * height + as<usize>(r0 - 1)];
+            if (p_hole > 0) {
+                res.adj_children_1based.push_back(as<f64>(o_idx));
+                res.adj_parents_1based.push_back(as<f64>(n_obj + p_hole));
+            }
+        }
+    }
+    return res;
+}
+
 Result<f64> region_perimeter_2d(MatRef<i32> labels, i32 label, i32 start_row, i32 start_col,
                                 Allocator* alloc) {
     const usize height = labels.rows();
@@ -1228,6 +1728,47 @@ Result<f64> region_perimeter_2d(MatRef<i32> labels, i32 label, i32 start_row, i3
     return 0.980 * as<f64>(ne) + 1.406 * as<f64>(no) - 0.091 * as<f64>(nc);
 }
 
+namespace {
+
+Error populate_region_topology(MatRef<i32> labels, MutArrayRef<RegionProps2D> out_props,
+                               Allocator* a) {
+    const usize H = labels.rows();
+    const i32* lp = labels.data();
+    for (usize idx = 0; idx < out_props.size(); ++idx) {
+        RegionProps2D& p = out_props[idx];
+        if (p.area <= 0) {
+            p.filled_area = 0;
+            p.euler_number = 0.0;
+            continue;
+        }
+        const i32 r0 = p.min_row, c0 = p.min_col;
+        const usize bh = as<usize>(p.max_row - r0 + 1);
+        const usize bw = as<usize>(p.max_col - c0 + 1);
+        Array<u8> sub(bh * bw, u8{0}, a);
+        Array<u8> filled(bh * bw, u8{0}, a);
+        const i32 target = as<i32>(idx + 1);
+        for (usize cc = 0; cc < bw; ++cc) {
+            const usize src_col = as<usize>(c0) + cc;
+            for (usize rr = 0; rr < bh; ++rr) {
+                if (lp[src_col * H + as<usize>(r0) + rr] == target) {
+                    sub[cc * bh + rr] = u8{1};
+                }
+            }
+        }
+        p.euler_number = bweuler_2d(MatRef<u8>(sub.as_ref(), bh, bw), 8).value_or(0.0);
+        KEEL_TRY(imfill_holes(MatRef<u8>(sub.as_ref(), bh, bw), 4,
+                              MutMatRef<u8>(filled.as_mut_ref(), bh, bw), a));
+        i64 fcnt = 0;
+        for (usize i = 0; i < filled.size(); ++i) {
+            if (filled[i] != u8{0}) ++fcnt;
+        }
+        p.filled_area = fcnt;
+    }
+    return Error::ok();
+}
+
+} // namespace
+
 Result<Array<RegionProps2D>> region_props_2d(MatRef<i32> labels, i32 num_labels,
                                              RegionPropFlags prop_flags, Allocator* alloc) {
     const usize height = labels.rows();
@@ -1245,6 +1786,7 @@ Result<Array<RegionProps2D>> region_props_2d(MatRef<i32> labels, i32 num_labels,
 
     const bool need_moments = (prop_flags & RegionPropFlags::Ellipse) != RegionPropFlags::Basic;
     const bool need_perim = (prop_flags & RegionPropFlags::Perimeter) != RegionPropFlags::Basic;
+    const bool need_topo = (prop_flags & RegionPropFlags::Topology) != RegionPropFlags::Basic;
 
     ArenaTemp scratch = keel::get_scratch(alloc);
     Allocator* a = scratch.allocator();
@@ -1326,6 +1868,9 @@ Result<Array<RegionProps2D>> region_props_2d(MatRef<i32> labels, i32 num_labels,
                 region_perimeter_2d(labels, as<i32>(idx + 1), first_r[idx], first_c[idx], a));
         }
     }
+    if (need_topo) {
+        KEEL_TRY(populate_region_topology(labels, out_props.as_mut_ref(), a));
+    }
     return out_props;
 }
 
@@ -1343,6 +1888,7 @@ Result<Array<RegionProps2D>> compute_props_from_runs(
 
     const bool need_moments = (prop_flags & RegionPropFlags::Ellipse) != RegionPropFlags::Basic;
     const bool need_perim = (prop_flags & RegionPropFlags::Perimeter) != RegionPropFlags::Basic;
+    const bool need_topo = (prop_flags & RegionPropFlags::Topology) != RegionPropFlags::Basic;
 
     Array<f64> sum_x(a);
     sum_x.assign(k_cnt, 0.0);
@@ -1404,7 +1950,7 @@ Result<Array<RegionProps2D>> compute_props_from_runs(
     }
 
     Array<i32> labels(a);
-    if (need_perim) {
+    if (need_perim || need_topo) {
         labels.assign(height * width, i32{0});
         i32* lptr = labels.data();
         for (const BwRun& run : cr.runs) {
@@ -1425,6 +1971,10 @@ Result<Array<RegionProps2D>> compute_props_from_runs(
                 region_perimeter_2d(MatRef<i32>(labels.as_ref(), height, width),
                                     as<i32>(idx + 1), first_r[idx], first_c[idx], a));
         }
+    }
+    if (need_topo) {
+        KEEL_TRY(populate_region_topology(MatRef<i32>(labels.as_ref(), height, width),
+                                          out_props.as_mut_ref(), a));
     }
     return out_props;
 }

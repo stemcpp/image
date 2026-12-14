@@ -62,31 +62,42 @@ f64 max_abs(ArrayRef<f64> v) noexcept {
     return mx;
 }
 
-Error canny_edge_2d(MatRef<f64> img, f64 high_frac_in, MutMatRef<u8> out, Allocator* a) {
+Error canny_edge_2d(MatRef<f64> img, f64 lo_in, f64 hi_in, bool thresh_specified, f64 sigma_in,
+                    MutMatRef<u8> out, f64& out_lo, f64& out_hi, Allocator* a) {
     const usize height = img.rows();
     const usize width = img.cols();
     const usize total = height * width;
     u8* out_data = out.data();
     fill(out_data, out_data + total, u8{0});
+    if (height < 3 || width < 3) {
+        out_lo = 0.0;
+        out_hi = 0.0;
+        return Error::ok();
+    }
 
-    const f64 sigma = keel::sqrt(2.0);
-    const i32 hw = max(i32{1}, as<i32>(keel::ceil(3.0 * sigma)));
+    const f64 sigma = (is_nan(sigma_in) || !(sigma_in > 0.0)) ? keel::sqrt(2.0) : sigma_in;
+    const f64 ssq = sigma * sigma;
+    i32 hw = 1;
+    for (i32 t = 1; t <= 30; ++t) {
+        if (keel::exp(-as<f64>(t * t) / (2.0 * ssq)) > 1e-4) {
+            hw = t;
+        }
+    }
     const usize l = as<usize>(2 * hw + 1);
     Array<f64> g(a);
     g.resize(l);
     Array<f64> dg(a);
     dg.resize(l);
-    f64 gsum = 0.0;
+    const f64 norm2pissq = kTau * ssq;
     for (usize i = 0; i < l; ++i) {
         const f64 x = as<f64>(as<i32>(i) - hw);
-        g[i] = keel::exp(-(x * x) / (2.0 * sigma * sigma));
-        gsum += g[i];
+        g[i] = keel::exp(-(x * x) / (2.0 * ssq)) / norm2pissq;
     }
-    for (usize i = 0; i < l; ++i) {
-        g[i] /= gsum;
-        const f64 x = as<f64>(as<i32>(i) - hw);
-        dg[i] = -x * keel::exp(-(x * x) / (2.0 * sigma * sigma));
+    dg[0] = g[1] - g[0];
+    for (usize i = 1; i + 1 < l; ++i) {
+        dg[i] = 0.5 * (g[i + 1] - g[i - 1]);
     }
+    dg[l - 1] = g[l - 1] - g[l - 2];
 
     Array<f64> tmp(a);
     tmp.resize(total);
@@ -95,26 +106,59 @@ Error canny_edge_2d(MatRef<f64> img, f64 high_frac_in, MutMatRef<u8> out, Alloca
     Array<f64> gy(a);
     gy.resize(total);
 
-    const ImfilterOptions repl_opts{.boundary = PadMode::Replicate};
-    KEEL_TRY(imfilter_2d(img, MatRef<f64>(g.as_ref(), l, 1u), repl_opts,
+    const ImfilterOptions conv_opts{.boundary = PadMode::Replicate, .flip_kernel = true};
+    KEEL_TRY(imfilter_2d(img, MatRef<f64>(g.as_ref(), l, 1u), conv_opts,
                          MutMatRef<f64>(tmp.as_mut_ref(), height, width)));
     KEEL_TRY(imfilter_2d(MatRef<f64>(tmp.as_ref(), height, width), MatRef<f64>(dg.as_ref(), 1u, l),
-                         repl_opts, MutMatRef<f64>(gx.as_mut_ref(), height, width)));
-    KEEL_TRY(imfilter_2d(img, MatRef<f64>(g.as_ref(), 1u, l), repl_opts,
+                         conv_opts, MutMatRef<f64>(gx.as_mut_ref(), height, width)));
+    KEEL_TRY(imfilter_2d(img, MatRef<f64>(g.as_ref(), 1u, l), conv_opts,
                          MutMatRef<f64>(tmp.as_mut_ref(), height, width)));
     KEEL_TRY(imfilter_2d(MatRef<f64>(tmp.as_ref(), height, width), MatRef<f64>(dg.as_ref(), l, 1u),
-                         repl_opts, MutMatRef<f64>(gy.as_mut_ref(), height, width)));
+                         conv_opts, MutMatRef<f64>(gy.as_mut_ref(), height, width)));
 
     Array<f64> mag(a);
     mag.resize(total);
     const f64 max_mag = detail::canny_grad_mag_f64(gx.data(), gy.data(), mag.data(), total);
     if (max_mag <= 0.0) {
+        out_lo = 0.0;
+        out_hi = 0.0;
         return Error::ok();
     }
+    for (usize i = 0; i < total; ++i) {
+        mag[i] /= max_mag;
+    }
 
-    const f64 high_frac = (is_nan(high_frac_in) || high_frac_in <= 0.0) ? 0.2 : high_frac_in;
-    const f64 high_t = high_frac * max_mag;
-    const f64 low_t = 0.4 * high_t;
+    f64 low_t = 0.0;
+    f64 high_t = 0.0;
+    if (!thresh_specified || is_nan(lo_in)) {
+        usize bins[64] = {};
+        for (usize i = 0; i < total; ++i) {
+            i32 bi = as<i32>(mag[i] * 63.0);
+            if (bi < 0) bi = 0;
+            if (bi > 63) bi = 63;
+            ++bins[as<usize>(bi)];
+        }
+        const f64 target = 0.7 * as<f64>(total);
+        usize cum = 0;
+        usize hi_idx = 63;
+        for (usize i = 0; i < 64; ++i) {
+            cum += bins[i];
+            if (as<f64>(cum) > target) {
+                hi_idx = i;
+                break;
+            }
+        }
+        high_t = as<f64>(hi_idx + 1u) / 64.0;
+        low_t = 0.4 * high_t;
+    } else if (is_nan(hi_in)) {
+        high_t = lo_in;
+        low_t = 0.4 * high_t;
+    } else {
+        low_t = lo_in;
+        high_t = hi_in;
+    }
+    out_lo = low_t;
+    out_hi = high_t;
 
     auto at = [&](usize r, usize c) noexcept -> f64 { return mag[c * height + r]; };
 
@@ -132,34 +176,34 @@ Error canny_edge_2d(MatRef<f64> img, f64 high_frac_in, MutMatRef<u8> out, Alloca
         for (usize r = 1; r + 1 < height; ++r) {
             const usize i = col_off + r;
             const f64 m = mag[i];
-            if (m < low_t) {
+            if (m <= low_t) {
                 continue;
             }
-            const f64 gxv = gx[i];
-            const f64 gyv = gy[i];
-            const f64 agx = keel::abs(gxv);
-            const f64 agy = keel::abs(gyv);
-            bool peak = false;
-            const bool same_sign = (gxv * gyv >= 0.0);
-            if (agx >= agy) {
-                const f64 a1 = at(r, c + 1);
-                const f64 b1 = at(r, c - 1);
-                const f64 a2 = same_sign ? at(r + 1, c + 1) : at(r - 1, c + 1);
-                const f64 b2 = same_sign ? at(r - 1, c - 1) : at(r + 1, c - 1);
-                const f64 lhs = m * agx;
-                const f64 d = agx - agy;
-                peak = (lhs >= d * a1 + agy * a2) && (lhs >= d * b1 + agy * b2);
+            const f64 ix = gx[i];
+            const f64 iy = gy[i];
+            const f64 ax = keel::abs(ix);
+            const f64 ay = keel::abs(iy);
+            f64 g1 = 0.0;
+            f64 g2 = 0.0;
+            if ((iy <= 0.0 && ix > -iy) || (iy >= 0.0 && ix < -iy)) {
+                const f64 d = ay / ax;
+                g1 = at(r, c + 1) * (1.0 - d) + at(r - 1, c + 1) * d;
+                g2 = at(r, c - 1) * (1.0 - d) + at(r + 1, c - 1) * d;
+            } else if ((ix > 0.0 && -iy >= ix) || (ix < 0.0 && -iy <= ix)) {
+                const f64 d = ax / ay;
+                g1 = at(r - 1, c) * (1.0 - d) + at(r - 1, c + 1) * d;
+                g2 = at(r + 1, c) * (1.0 - d) + at(r + 1, c - 1) * d;
+            } else if ((ix <= 0.0 && ix > iy) || (ix >= 0.0 && ix < iy)) {
+                const f64 d = ax / ay;
+                g1 = at(r - 1, c) * (1.0 - d) + at(r - 1, c - 1) * d;
+                g2 = at(r + 1, c) * (1.0 - d) + at(r + 1, c + 1) * d;
             } else {
-                const f64 a1 = at(r + 1, c);
-                const f64 b1 = at(r - 1, c);
-                const f64 a2 = same_sign ? at(r + 1, c + 1) : at(r + 1, c - 1);
-                const f64 b2 = same_sign ? at(r - 1, c - 1) : at(r - 1, c + 1);
-                const f64 lhs = m * agy;
-                const f64 d = agy - agx;
-                peak = (lhs >= d * a1 + agx * a2) && (lhs >= d * b1 + agx * b2);
+                const f64 d = ay / ax;
+                g1 = at(r, c - 1) * (1.0 - d) + at(r - 1, c - 1) * d;
+                g2 = at(r, c + 1) * (1.0 - d) + at(r + 1, c + 1) * d;
             }
-            if (peak) {
-                if (m >= high_t) {
+            if (m >= g1 && m >= g2) {
+                if (m > high_t) {
                     out_data[i] = u8{1};
                     stack.push_back(EdgePix{as<i32>(r), as<i32>(c)});
                 } else {
@@ -182,6 +226,153 @@ Error canny_edge_2d(MatRef<f64> img, f64 high_frac_in, MutMatRef<u8> out, Alloca
             if (nr < 0 || nr >= h || nc < 0 || nc >= w) {
                 continue;
             }
+            const usize q = as<usize>(nc) * height + as<usize>(nr);
+            if (!out_data[q] && weak[q] != u8{0}) {
+                out_data[q] = u8{1};
+                stack.push_back(EdgePix{nr, nc});
+            }
+        }
+    }
+    return Error::ok();
+}
+
+Error approxcanny_edge_2d(MatRef<f64> img, f64 lo_in, f64 hi_in, bool thresh_specified,
+                          MutMatRef<u8> out, f64& out_lo, f64& out_hi, Allocator* a) {
+    const usize height = img.rows();
+    const usize width = img.cols();
+    const usize total = height * width;
+    u8* out_data = out.data();
+    fill(out_data, out_data + total, u8{0});
+    if (height < 3 || width < 3) {
+        out_lo = 0.0;
+        out_hi = 0.0;
+        return Error::ok();
+    }
+
+    Array<f64> gx(a);
+    gx.resize(total);
+    Array<f64> gy(a);
+    gy.resize(total);
+    const f64* src = img.data();
+    auto s_at = [&](i64 r, i64 c) noexcept -> f64 {
+        const i64 rr = (r < 0) ? 0 : ((r >= as<i64>(height)) ? as<i64>(height) - 1 : r);
+        const i64 cc = (c < 0) ? 0 : ((c >= as<i64>(width)) ? as<i64>(width) - 1 : c);
+        return src[as<usize>(cc) * height + as<usize>(rr)];
+    };
+    Array<f64> mag(a);
+    mag.resize(total);
+    f64 max_mag = 0.0;
+    for (usize c = 0; c < width; ++c) {
+        const i64 ic = as<i64>(c);
+        for (usize r = 0; r < height; ++r) {
+            const i64 ir = as<i64>(r);
+            const f64 a00 = s_at(ir - 1, ic - 1), a01 = s_at(ir - 1, ic), a02 = s_at(ir - 1, ic + 1);
+            const f64 a10 = s_at(ir, ic - 1),     a12 = s_at(ir, ic + 1);
+            const f64 a20 = s_at(ir + 1, ic - 1), a21 = s_at(ir + 1, ic), a22 = s_at(ir + 1, ic + 1);
+            const f64 ix = (a02 + 2.0 * a12 + a22) - (a00 + 2.0 * a10 + a20);
+            const f64 iy = (a20 + 2.0 * a21 + a22) - (a00 + 2.0 * a01 + a02);
+            const usize idx = c * height + r;
+            gx[idx] = ix;
+            gy[idx] = iy;
+            const f64 m = keel::abs(ix) + keel::abs(iy);
+            mag[idx] = m;
+            if (m > max_mag) max_mag = m;
+        }
+    }
+    if (max_mag <= 0.0) {
+        out_lo = 0.0;
+        out_hi = 0.0;
+        return Error::ok();
+    }
+    for (usize i = 0; i < total; ++i) {
+        mag[i] /= max_mag;
+    }
+
+    f64 low_t = 0.0;
+    f64 high_t = 0.0;
+    if (!thresh_specified || is_nan(lo_in)) {
+        usize bins[64] = {};
+        for (usize i = 0; i < total; ++i) {
+            i32 bi = as<i32>(mag[i] * 63.0);
+            if (bi < 0) bi = 0;
+            if (bi > 63) bi = 63;
+            ++bins[as<usize>(bi)];
+        }
+        const f64 target = 0.7 * as<f64>(total);
+        usize cum = 0;
+        usize hi_idx = 63;
+        for (usize i = 0; i < 64; ++i) {
+            cum += bins[i];
+            if (as<f64>(cum) > target) {
+                hi_idx = i;
+                break;
+            }
+        }
+        high_t = as<f64>(hi_idx + 1u) / 64.0;
+        low_t = 0.4 * high_t;
+    } else if (is_nan(hi_in)) {
+        high_t = lo_in;
+        low_t = 0.4 * high_t;
+    } else {
+        low_t = lo_in;
+        high_t = hi_in;
+    }
+    out_lo = low_t;
+    out_hi = high_t;
+
+    auto at = [&](usize r, usize c) noexcept -> f64 { return mag[c * height + r]; };
+    constexpr f64 kTan675 = 2.414213562373095;
+    Array<u8> weak(a);
+    weak.assign(total, u8{0});
+    struct EdgePix {
+        i32 r;
+        i32 c;
+    };
+    Array<EdgePix> stack(a);
+    stack.reserve(total / 16 + 1);
+
+    for (usize c = 1; c + 1 < width; ++c) {
+        const usize col_off = c * height;
+        for (usize r = 1; r + 1 < height; ++r) {
+            const usize i = col_off + r;
+            const f64 m = mag[i];
+            if (m <= low_t) continue;
+            const f64 ix = gx[i];
+            const f64 iy = gy[i];
+            const f64 ax = keel::abs(ix);
+            const f64 ay = keel::abs(iy);
+            bool ok = false;
+            if (ax > kTan675 * ay) {
+                ok = (m > at(r, c - 1) && m >= at(r, c + 1));
+            } else if (ay > kTan675 * ax) {
+                ok = (m > at(r - 1, c) && m >= at(r + 1, c));
+            } else if (ix * iy > 0.0) {
+                ok = (m > at(r - 1, c - 1) && m > at(r + 1, c + 1));
+            } else {
+                ok = (m > at(r - 1, c + 1) && m > at(r + 1, c - 1));
+            }
+            if (ok) {
+                if (m > high_t) {
+                    out_data[i] = u8{1};
+                    stack.push_back(EdgePix{as<i32>(r), as<i32>(c)});
+                } else {
+                    weak[i] = u8{1};
+                }
+            }
+        }
+    }
+
+    static constexpr i32 kDr8[8] = {-1, -1, -1, 0, 0, 1, 1, 1};
+    static constexpr i32 kDc8[8] = {-1, 0, 1, -1, 1, -1, 0, 1};
+    const i32 h = as<i32>(height);
+    const i32 w = as<i32>(width);
+    while (!stack.empty()) {
+        const EdgePix p = stack.back();
+        stack.pop_back();
+        for (i32 k = 0; k < 8; ++k) {
+            const i32 nr = p.r + kDr8[k];
+            const i32 nc = p.c + kDc8[k];
+            if (nr < 0 || nr >= h || nc < 0 || nc >= w) continue;
             const usize q = as<usize>(nc) * height + as<usize>(nr);
             if (!out_data[q] && weak[q] != u8{0}) {
                 out_data[q] = u8{1};
@@ -272,6 +463,48 @@ Error imgradientxy_2d(MatRef<f64> img, GradientMethod method, MutMatRef<f64> out
             KEEL_TRY(imfilter_2d(img, MatRef<f64>(ArrayRef<f64>(kKy, 9), 3u, 3u), repl_opts,
                                  out_gy));
             break;
+        }
+    }
+    return Error::ok();
+}
+
+Error imgradient_roberts_2d(MatRef<f64> img, MutMatRef<f64> out_mag,
+                            MutMatRef<f64> out_dir) noexcept {
+    const usize height = img.rows();
+    const usize width = img.cols();
+    const usize total = height * width;
+    if (img.empty() || out_mag.rows() != height || out_mag.cols() != width ||
+        (!out_dir.empty() && (out_dir.rows() != height || out_dir.cols() != width))) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    ArenaTemp scratch = keel::get_scratch(nullptr);
+    Array<f64> gx(total, 0.0, scratch.allocator());
+    Array<f64> gy(total, 0.0, scratch.allocator());
+    static constexpr f64 kRx[4] = {1.0, 0.0, 0.0, -1.0};
+    static constexpr f64 kRy[4] = {0.0, -1.0, 1.0, 0.0};
+    const ImfilterOptions repl_opts{.boundary = PadMode::Replicate};
+    KEEL_TRY(imfilter_2d(img, MatRef<f64>(ArrayRef<f64>(kRx, 4), 2u, 2u), repl_opts,
+                         MutMatRef<f64>(gx.as_mut_ref(), height, width)));
+    KEEL_TRY(imfilter_2d(img, MatRef<f64>(ArrayRef<f64>(kRy, 4), 2u, 2u), repl_opts,
+                         MutMatRef<f64>(gy.as_mut_ref(), height, width)));
+
+    f64* mag_ptr = out_mag.data();
+    const bool need_dir = !out_dir.empty();
+    f64* dir_ptr = need_dir ? out_dir.data() : nullptr;
+    const f64 r2d = 180.0 / kPi;
+    for (usize i = 0; i < total; ++i) {
+        const f64 x = gx[i];
+        const f64 y = gy[i];
+        mag_ptr[i] = keel::hypot(x, y);
+        if (need_dir) {
+            if (x == 0.0 && y == 0.0) {
+                dir_ptr[i] = 0.0;
+            } else {
+                f64 ang = (keel::atan2(y, -x) - 0.75 * kPi) * r2d;
+                while (ang <= -180.0) ang += 360.0;
+                while (ang > 180.0) ang -= 360.0;
+                dir_ptr[i] = ang;
+            }
         }
     }
     return Error::ok();
@@ -446,7 +679,8 @@ Error imgradientxyz_3d(VolRef<f64> vol, GradientMethod method, MutVolRef<f64> ou
     return Error::ok();
 }
 
-Error edge_2d(MatRef<f64> img, EdgeMethod method, f64 thresh, MutMatRef<u8> out, Allocator* alloc) {
+Error edge_2d_ex(MatRef<f64> img, const EdgeOptions& opts, MutMatRef<u8> out, f64& out_thresh_lo,
+                 f64& out_thresh_hi, MutMatRef<f64> out_gv, MutMatRef<f64> out_gh, Allocator* alloc) {
     const usize height = img.rows();
     const usize width = img.cols();
     const usize total = height * width;
@@ -455,41 +689,59 @@ Error edge_2d(MatRef<f64> img, EdgeMethod method, f64 thresh, MutMatRef<u8> out,
     }
     ArenaTemp scratch = keel::get_scratch(alloc);
     Allocator* a = scratch.allocator();
-    if (method == EdgeMethod::Canny) {
-        return canny_edge_2d(img, thresh, out, a);
+    out_thresh_lo = 0.0;
+    out_thresh_hi = Limits<f64>::quiet_nan();
+
+    if (opts.method == EdgeMethod::Canny) {
+        return canny_edge_2d(img, opts.thresh_lo, opts.thresh_hi, opts.thresh_specified, opts.sigma,
+                             out, out_thresh_lo, out_thresh_hi, a);
     }
+    if (opts.method == EdgeMethod::ApproxCanny) {
+        return approxcanny_edge_2d(img, opts.thresh_lo, opts.thresh_hi, opts.thresh_specified,
+                                   out, out_thresh_lo, out_thresh_hi, a);
+    }
+
     const ImfilterOptions repl_opts{.boundary = PadMode::Replicate};
     u8* out_col_major = out.data();
-    if (method == EdgeMethod::Log || method == EdgeMethod::ZeroCross) {
-        KEEL_TRY_ASSIGN(const Kernel2D klog, fspecial_log(5, 5, 0.5, a));
+    fill(out_col_major, out_col_major + total, u8{0});
+
+    if (opts.method == EdgeMethod::Log || opts.method == EdgeMethod::ZeroCross) {
+        const f64 sigma = (is_nan(opts.sigma) || !(opts.sigma > 0.0)) ? 2.0 : opts.sigma;
+        const i32 rad = max(i32{1}, as<i32>(keel::ceil(3.0 * sigma)));
+        const i32 ksz = 2 * rad + 1;
+        KEEL_TRY_ASSIGN(const Kernel2D klog, fspecial_log(ksz, ksz, sigma, a));
         Array<f64> y(a);
         y.resize(total);
         KEEL_TRY(imfilter_2d(img, klog.view(), repl_opts,
                              MutMatRef<f64>(y.as_mut_ref(), height, width)));
-        const f64 th = is_nan(thresh) ? (0.05 * max_abs(y.as_ref())) : thresh;
-        const i32 h = as<i32>(height);
-        const i32 w = as<i32>(width);
-        for (i32 c = 0; c < w; ++c) {
-            for (i32 r = 0; r < h; ++r) {
-                const f64 av = y[as<usize>(c) * height + as<usize>(r)];
+        f64 mean_abs = 0.0;
+        for (usize i = 0; i < total; ++i) {
+            mean_abs += keel::abs(y[i]);
+        }
+        mean_abs /= as<f64>(total);
+        const f64 th =
+            (!opts.thresh_specified || is_nan(opts.thresh_lo)) ? (0.75 * mean_abs) : opts.thresh_lo;
+        out_thresh_lo = th;
+
+        auto y_at = [&](usize r, usize c) noexcept -> f64 { return y[c * height + r]; };
+        for (usize c = 1; c + 1 < width; ++c) {
+            for (usize r = 1; r + 1 < height; ++r) {
+                const f64 v = y_at(r, c);
                 bool zc = false;
-                for (i32 dr = -1; dr <= 1 && !zc; ++dr) {
-                    for (i32 dc = -1; dc <= 1 && !zc; ++dc) {
-                        if (dr == 0 && dc == 0) {
-                            continue;
-                        }
-                        const i32 rr = r + dr;
-                        const i32 cc = c + dc;
-                        if (rr < 0 || rr >= h || cc < 0 || cc >= w) {
-                            continue;
-                        }
-                        const f64 bv = y[as<usize>(cc) * height + as<usize>(rr)];
-                        if (av * bv < 0.0 && keel::abs(av - bv) > th) {
-                            zc = true;
-                        }
-                    }
+                if (v < 0.0) {
+                    const f64 l = y_at(r, c - 1), ri = y_at(r, c + 1);
+                    const f64 u = y_at(r - 1, c), d = y_at(r + 1, c);
+                    zc = (ri > 0.0 && keel::abs(v - ri) > th) ||
+                         (l > 0.0 && keel::abs(v - l) > th) ||
+                         (d > 0.0 && keel::abs(v - d) > th) ||
+                         (u > 0.0 && keel::abs(v - u) > th);
+                } else if (v == 0.0) {
+                    const f64 l = y_at(r, c - 1), ri = y_at(r, c + 1);
+                    const f64 u = y_at(r - 1, c), d = y_at(r + 1, c);
+                    zc = (l * ri < 0.0 && keel::abs(l - ri) > 2.0 * th) ||
+                         (u * d < 0.0 && keel::abs(u - d) > 2.0 * th);
                 }
-                out_col_major[as<usize>(c) * height + as<usize>(r)] = zc ? u8{1} : u8{0};
+                out_col_major[c * height + r] = zc ? u8{1} : u8{0};
             }
         }
         return Error::ok();
@@ -499,32 +751,153 @@ Error edge_2d(MatRef<f64> img, EdgeMethod method, f64 thresh, MutMatRef<u8> out,
     gx.resize(total);
     Array<f64> gy(a);
     gy.resize(total);
-    f64 auto_frac = 0.4;
-    if (method == EdgeMethod::Roberts) {
-        static constexpr f64 kRx[4] = {1.0, 0.0, 0.0, -1.0};
-        static constexpr f64 kRy[4] = {0.0, -1.0, 1.0, 0.0};
-        KEEL_TRY(imfilter_2d(img, MatRef<f64>(ArrayRef<f64>(kRx, 4), 2u, 2u), repl_opts,
-                             MutMatRef<f64>(gx.as_mut_ref(), height, width)));
-        KEEL_TRY(imfilter_2d(img, MatRef<f64>(ArrayRef<f64>(kRy, 4), 2u, 2u), repl_opts,
-                             MutMatRef<f64>(gy.as_mut_ref(), height, width)));
-        auto_frac = 0.5;
+    const f64* src = img.data();
+    auto clamp_edge = [](i64 x, usize n) noexcept -> usize {
+        if (x < 0) return 0u;
+        if (x >= as<i64>(n)) return n - 1u;
+        return as<usize>(x);
+    };
+
+    f64 scale_factor = 4.0;
+    if (opts.method == EdgeMethod::Roberts) {
+        scale_factor = 6.0;
+        for (usize c = 0; c < width; ++c) {
+            const usize c1 = (c + 1 < width) ? (c + 1) : (width - 1);
+            for (usize r = 0; r < height; ++r) {
+                const usize r1 = (r + 1 < height) ? (r + 1) : (height - 1);
+                const f64 a00 = src[c * height + r];
+                const f64 a01 = src[c1 * height + r];
+                const f64 a10 = src[c * height + r1];
+                const f64 a11 = src[c1 * height + r1];
+                gx[c * height + r] = 0.5 * (a00 - a11);
+                gy[c * height + r] = 0.5 * (a01 - a10);
+            }
+        }
+    } else if (opts.method == EdgeMethod::Prewitt) {
+        for (usize c = 0; c < width; ++c) {
+            const usize cm = clamp_edge(as<i64>(c) - 1, width);
+            const usize cp = clamp_edge(as<i64>(c) + 1, width);
+            for (usize r = 0; r < height; ++r) {
+                const usize rm = clamp_edge(as<i64>(r) - 1, height);
+                const usize rp = clamp_edge(as<i64>(r) + 1, height);
+                const f64 s_left = src[cm * height + rm] + src[cm * height + r] + src[cm * height + rp];
+                const f64 s_right = src[cp * height + rm] + src[cp * height + r] + src[cp * height + rp];
+                const f64 s_top = src[cm * height + rm] + src[c * height + rm] + src[cp * height + rm];
+                const f64 s_bot = src[cm * height + rp] + src[c * height + rp] + src[cp * height + rp];
+                gx[c * height + r] = (s_left - s_right) / 6.0;
+                gy[c * height + r] = (s_top - s_bot) / 6.0;
+            }
+        }
     } else {
-        const GradientMethod gm =
-            (method == EdgeMethod::Prewitt) ? GradientMethod::Prewitt : GradientMethod::Sobel;
-        KEEL_TRY(imgradientxy_2d(img, gm, MutMatRef<f64>(gx.as_mut_ref(), height, width),
-                                 MutMatRef<f64>(gy.as_mut_ref(), height, width)));
+        // Sobel: correlate with op' (for Gv) and op = [1 2 1; 0 0 0; -1 -2 -1]/8 (for Gh) in column-major order.
+        static constexpr f64 kOpT[9] = {0.125, 0.25, 0.125, 0.0, 0.0, 0.0, -0.125, -0.25, -0.125};
+        static constexpr f64 kOp[9]  = {0.125, 0.0, -0.125, 0.25, 0.0, -0.25, 0.125, 0.0, -0.125};
+        for (usize c = 0; c < width; ++c) {
+            for (usize r = 0; r < height; ++r) {
+                f64 sv = 0.0;
+                f64 sh = 0.0;
+                for (i32 kc = 0; kc < 3; ++kc) {
+                    const usize cc = clamp_edge(as<i64>(c) + kc - 1, width);
+                    for (i32 kr = 0; kr < 3; ++kr) {
+                        const usize rr = clamp_edge(as<i64>(r) + kr - 1, height);
+                        const f64 px = src[cc * height + rr];
+                        const usize ki = as<usize>(kc) * 3u + as<usize>(kr);
+                        sv += kOpT[ki] * px;
+                        sh += kOp[ki] * px;
+                    }
+                }
+                gx[c * height + r] = sv;
+                gy[c * height + r] = sh;
+            }
+        }
     }
 
-    Array<f64> gmag(a);
-    gmag.resize(total);
-    for (usize i = 0; i < total; ++i) {
-        gmag[i] = keel::sqrt(gx[i] * gx[i] + gy[i] * gy[i]);
+    if (out_gv.rows() == height && out_gv.cols() == width) {
+        copy_n(gx.data(), total, out_gv.data());
     }
-    const f64 th = is_nan(thresh) ? (auto_frac * max_abs(gmag.as_ref())) : thresh;
+    if (out_gh.rows() == height && out_gh.cols() == width) {
+        copy_n(gy.data(), total, out_gh.data());
+    }
+
+    const f64 kx = (opts.direction == EdgeDirection::Horizontal) ? 0.0 : 1.0;
+    const f64 ky = (opts.direction == EdgeDirection::Vertical) ? 0.0 : 1.0;
+    Array<f64> bv(a);
+    bv.resize(total);
+    Array<f64> bh(a);
+    bh.resize(total);
+    Array<f64> b(a);
+    b.resize(total);
+    f64 sum_b = 0.0;
     for (usize i = 0; i < total; ++i) {
-        out_col_major[i] = (gmag[i] > th) ? u8{1} : u8{0};
+        const f64 v2 = gx[i] * gx[i];
+        const f64 h2 = gy[i] * gy[i];
+        bv[i] = v2;
+        bh[i] = h2;
+        const f64 bi = kx * v2 + ky * h2;
+        b[i] = bi;
+        sum_b += bi;
+    }
+
+    f64 cutoff = 0.0;
+    if (!opts.thresh_specified || is_nan(opts.thresh_lo)) {
+        cutoff = scale_factor * (sum_b / as<f64>(total));
+        out_thresh_lo = keel::sqrt(cutoff);
+    } else {
+        out_thresh_lo = opts.thresh_lo;
+        cutoff = opts.thresh_lo * opts.thresh_lo;
+    }
+
+    if (!opts.thinning) {
+        for (usize i = 0; i < total; ++i) {
+            out_col_major[i] = (b[i] > cutoff) ? u8{1} : u8{0};
+        }
+        return Error::ok();
+    }
+
+    auto b_at = [&](i64 r, i64 c) noexcept -> f64 {
+        if (r < 0 || r >= as<i64>(height) || c < 0 || c >= as<i64>(width)) return 0.0;
+        return b[as<usize>(c) * height + as<usize>(r)];
+    };
+
+    for (usize c = 0; c < width; ++c) {
+        const i64 ic = as<i64>(c);
+        for (usize r = 0; r < height; ++r) {
+            const i64 ir = as<i64>(r);
+            const usize idx = c * height + r;
+            const f64 bc = b[idx];
+            if (bc <= cutoff) continue;
+            bool keep = false;
+            if (opts.method == EdgeMethod::Roberts) {
+                const bool d1 = bv[idx] >= bh[idx];
+                const bool d2 = bh[idx] >= bv[idx];
+                keep = (d1 && bc >= b_at(ir - 1, ic - 1) && bc > b_at(ir + 1, ic + 1)) ||
+                       (d2 && bc >= b_at(ir - 1, ic + 1) && bc > b_at(ir + 1, ic - 1));
+            } else if (opts.direction == EdgeDirection::Both) {
+                keep = ((bv[idx] >= bh[idx]) && bc >= b_at(ir, ic - 1) && bc > b_at(ir, ic + 1)) ||
+                       ((bh[idx] >= bv[idx]) && bc >= b_at(ir - 1, ic) && bc > b_at(ir + 1, ic));
+            } else if (opts.direction == EdgeDirection::Vertical) {
+                keep = (bv[idx] >= bh[idx]) &&
+                       ((bc >= b_at(ir, ic - 1) && bc > b_at(ir, ic + 1)) ||
+                        (bc >= b_at(ir - 1, ic) && bc > b_at(ir + 1, ic)));
+            } else {
+                keep = (bh[idx] >= bv[idx]) &&
+                       ((bc >= b_at(ir - 1, ic) && bc > b_at(ir + 1, ic)) ||
+                        (bc >= b_at(ir, ic - 1) && bc > b_at(ir, ic + 1)));
+            }
+            if (keep) out_col_major[idx] = u8{1};
+        }
     }
     return Error::ok();
+}
+
+Error edge_2d(MatRef<f64> img, EdgeMethod method, f64 thresh, MutMatRef<u8> out, Allocator* alloc) {
+    EdgeOptions opts;
+    opts.method = method;
+    opts.thresh_lo = thresh;
+    opts.thresh_specified = !is_nan(thresh);
+    f64 out_lo = 0.0;
+    f64 out_hi = 0.0;
+    return edge_2d_ex(img, opts, out, out_lo, out_hi, {}, {}, alloc);
 }
 
 Error edge_2d(MatRef<u8> img, EdgeMethod method, f64 thresh, MutMatRef<u8> out, Allocator* alloc) {
@@ -555,9 +928,9 @@ Error cornermetric_2d(MatRef<f64> unit_img, CornerMethod method, f64 sensitivity
         return Error{ErrorCode::InvalidArgument, 0};
     }
 
-    static constexpr f64 kDefaultCoef[5] = {0.12007838422146333, 0.23388075753362165,
-                                            0.29208171648983004, 0.23388075753362165,
-                                            0.12007838422146333};
+    static constexpr f64 kDefaultCoef[5] = {0.12007838424321347, 0.23388075658535030,
+                                            0.29208171834287243, 0.23388075658535030,
+                                            0.12007838424321347};
     ArrayRef<f64> fc =
         (filter_coef.size() == 0) ? ArrayRef<f64>(kDefaultCoef, 5) : filter_coef;
     const usize lc = fc.size();

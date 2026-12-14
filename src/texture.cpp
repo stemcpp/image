@@ -135,4 +135,71 @@ Result<GlcmProps> graycoprops(MatRef<f64> glcm) noexcept {
     return out;
 }
 
+Error graycomatrix_multi(MatRef<f64> img, i32 num_levels, ArrayRef<i32> off_r, ArrayRef<i32> off_c,
+                         f64 g_low, f64 g_high, bool symmetric, MutVolRef<f64> out_glcm,
+                         MutMatRef<f64> out_si_opt, Allocator* alloc) {
+    if (img.empty() || num_levels < 2 || !keel::is_finite(g_low) || !keel::is_finite(g_high) ||
+        !(g_high > g_low) || off_r.empty() || off_r.size() != off_c.size()) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    const usize nl = as<usize>(num_levels);
+    const usize noff = off_r.size();
+    if (out_glcm.extent(0) != nl || out_glcm.extent(1) != nl || out_glcm.extent(2) != noff) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+
+    const usize height = img.rows();
+    const usize width = img.cols();
+    const usize npix = img.size();
+    const f64* ip = img.data();
+    f64* gp = out_glcm.data();
+    const usize slice_sz = nl * nl;
+    for (usize i = 0; i < slice_sz * noff; ++i) gp[i] = 0.0;
+
+    ArenaTemp scratch = get_scratch(alloc);
+    Array<i32> q(npix, -1, scratch.allocator());
+    const f64 scale = as<f64>(num_levels) / (g_high - g_low);
+    const f64 max_lvl = as<f64>(num_levels - 1);
+    const bool write_si = !out_si_opt.empty() && out_si_opt.rows() == height && out_si_opt.cols() == width;
+    f64* sip = write_si ? out_si_opt.data() : nullptr;
+
+    for (usize i = 0; i < npix; ++i) {
+        const f64 v = ip[i];
+        if (keel::is_nan(v)) {
+            q[i] = -1;
+            if (sip) sip[i] = Limits<f64>::quiet_nan();
+            continue;
+        }
+        const f64 scaled = keel::floor((v - g_low) * scale);
+        i32 lvl = 0;
+        if (scaled <= 0.0) lvl = 0;
+        else if (scaled >= max_lvl) lvl = num_levels - 1;
+        else lvl = as<i32>(scaled);
+        q[i] = lvl;
+        if (sip) sip[i] = as<f64>(lvl + 1);
+    }
+
+    for (usize k = 0; k < noff; ++k) {
+        f64* gslice = gp + k * slice_sz;
+        const i64 dr = as<i64>(off_r[k]);
+        const i64 dc = as<i64>(off_c[k]);
+        for (usize c = 0; c < width; ++c) {
+            const i64 c2 = as<i64>(c) + dc;
+            if (c2 < 0 || c2 >= as<i64>(width)) continue;
+            for (usize r = 0; r < height; ++r) {
+                const i64 r2 = as<i64>(r) + dr;
+                if (r2 < 0 || r2 >= as<i64>(height)) continue;
+                const i32 i_lvl = q[r + c * height];
+                const i32 j_lvl = q[as<usize>(r2) + as<usize>(c2) * height];
+                if (i_lvl < 0 || j_lvl < 0) continue;
+                gslice[as<usize>(i_lvl) + as<usize>(j_lvl) * nl] += 1.0;
+                if (symmetric) {
+                    gslice[as<usize>(j_lvl) + as<usize>(i_lvl) * nl] += 1.0;
+                }
+            }
+        }
+    }
+    return Error::ok();
+}
+
 } // namespace stem::image

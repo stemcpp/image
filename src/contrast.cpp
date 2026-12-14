@@ -1,5 +1,6 @@
 #include "stem/image.h"
 
+#include "keel/algo.h"
 #include "keel/arena.h"
 #include "keel/math.h"
 
@@ -110,8 +111,9 @@ inline i32 level_of_unit(f64 u, i32 bins) noexcept {
 
 } // namespace
 
-Error gaussian_filter_2d(MatRef<f64> in, f64 sigma, i32 filter_size, bool symmetric_pad,
-                         MutMatRef<f64> out, Allocator* alloc) {
+Error gaussian_filter_2d_aniso(MatRef<f64> in, f64 sigma_r, f64 sigma_c,
+                               i32 filter_size_r, i32 filter_size_c,
+                               bool symmetric_pad, MutMatRef<f64> out, Allocator* alloc) {
     if (in.empty() || out.rows() != in.rows() || out.cols() != in.cols()) {
         return Error{ErrorCode::InvalidArgument, 0};
     }
@@ -120,32 +122,53 @@ Error gaussian_filter_2d(MatRef<f64> in, f64 sigma, i32 filter_size, bool symmet
     const usize n = in.size();
     const f64* in_col_major = in.data();
     f64* out_col_major = out.data();
-    if (!is_finite(sigma) || sigma > 1e6) return Error{ErrorCode::InvalidArgument, 0};
-    if (filter_size <= 0) {
-        filter_size = (sigma > 0.0) ? (2 * as<i32>(keel::ceil(2.0 * sigma)) + 1) : 3;
-        if (filter_size < 3) filter_size = 3;
+    if (!is_finite(sigma_r) || sigma_r < 0.0 || sigma_r > 1e6 ||
+        !is_finite(sigma_c) || sigma_c < 0.0 || sigma_c > 1e6) {
+        return Error{ErrorCode::InvalidArgument, 0};
     }
-    if ((filter_size % 2) == 0) filter_size += 1;
-    if (!(sigma > 0.0)) {
+    auto normalize_fsize = [](i32 fs, f64 sig) noexcept -> i32 {
+        if (fs <= 0) {
+            fs = (sig > 0.0) ? (2 * as<i32>(keel::ceil(2.0 * sig)) + 1) : 1;
+            if (sig > 0.0 && fs < 3) fs = 3;
+        }
+        if ((fs % 2) == 0) fs += 1;
+        return fs;
+    };
+    filter_size_r = normalize_fsize(filter_size_r, sigma_r);
+    filter_size_c = normalize_fsize(filter_size_c, sigma_c);
+    if (!(sigma_r > 0.0) && !(sigma_c > 0.0)) {
         for (usize i = 0; i < n; ++i) out_col_major[i] = in_col_major[i];
         return Error::ok();
     }
 
+    auto build_gauss = [](f64 sig, i32 fs, Array<f64>& kout) {
+        kout.resize(as<usize>(fs), 0.0);
+        if (!(sig > 0.0) || fs <= 1) {
+            kout[0] = 1.0;
+            return;
+        }
+        const f64 cx = as<f64>(fs - 1) / 2.0;
+        const f64 inv2s2 = 1.0 / (2.0 * sig * sig);
+        f64 gsum = 0.0;
+        for (i32 i = 0; i < fs; ++i) {
+            const f64 d = as<f64>(i) - cx;
+            kout[as<usize>(i)] = keel::exp(-d * d * inv2s2);
+            gsum += kout[as<usize>(i)];
+        }
+        if (gsum > 0.0) {
+            for (i32 i = 0; i < fs; ++i) kout[as<usize>(i)] /= gsum;
+        }
+    };
+
     ArenaTemp scratch = keel::get_scratch(alloc);
     Allocator* sa = scratch.allocator();
-    const i32 half = (filter_size - 1) / 2;
-    const f64 cx = as<f64>(filter_size - 1) / 2.0;
-    const f64 inv2s2 = 1.0 / (2.0 * sigma * sigma);
-    Array<f64> g(as<usize>(filter_size), 0.0, sa);
-    f64 gsum = 0.0;
-    for (i32 i = 0; i < filter_size; ++i) {
-        const f64 d = as<f64>(i) - cx;
-        g[as<usize>(i)] = keel::exp(-d * d * inv2s2);
-        gsum += g[as<usize>(i)];
-    }
-    if (gsum > 0.0) {
-        for (i32 i = 0; i < filter_size; ++i) g[as<usize>(i)] /= gsum;
-    }
+    Array<f64> gr(sa), gc(sa);
+    build_gauss(sigma_r, filter_size_r, gr);
+    build_gauss(sigma_c, filter_size_c, gc);
+    const i32 hr = (as<i32>(gr.size()) - 1) / 2;
+    const i32 hc = (as<i32>(gc.size()) - 1) / 2;
+    const i32 kr_sz = as<i32>(gr.size());
+    const i32 kc_sz = as<i32>(gc.size());
 
     const i32 ih = as<i32>(height);
     const i32 iw = as<i32>(width);
@@ -156,10 +179,10 @@ Error gaussian_filter_2d(MatRef<f64> in, f64 sigma, i32 filter_size, bool symmet
         const usize dst_col = as<usize>(c) * height;
         for (i32 r = 0; r < ih; ++r) {
             f64 acc = 0.0;
-            for (i32 k = 0; k < filter_size; ++k) {
-                const i32 sc = symmetric_pad ? sym_half_idx(c + k - half, iw)
-                                             : clamp_idx(c + k - half, iw);
-                acc += g[as<usize>(k)] * in_col_major[as<usize>(sc) * height + as<usize>(r)];
+            for (i32 k = 0; k < kc_sz; ++k) {
+                const i32 sc = symmetric_pad ? sym_half_idx(c + k - hc, iw)
+                                             : clamp_idx(c + k - hc, iw);
+                acc += gc[as<usize>(k)] * in_col_major[as<usize>(sc) * height + as<usize>(r)];
             }
             tmp[dst_col + as<usize>(r)] = acc;
         }
@@ -170,15 +193,21 @@ Error gaussian_filter_2d(MatRef<f64> in, f64 sigma, i32 filter_size, bool symmet
         const usize col_off = as<usize>(c) * height;
         for (i32 r = 0; r < ih; ++r) {
             f64 acc = 0.0;
-            for (i32 k = 0; k < filter_size; ++k) {
-                const i32 sr = symmetric_pad ? sym_half_idx(r + k - half, ih)
-                                             : clamp_idx(r + k - half, ih);
-                acc += g[as<usize>(k)] * tmp[col_off + as<usize>(sr)];
+            for (i32 k = 0; k < kr_sz; ++k) {
+                const i32 sr = symmetric_pad ? sym_half_idx(r + k - hr, ih)
+                                             : clamp_idx(r + k - hr, ih);
+                acc += gr[as<usize>(k)] * tmp[col_off + as<usize>(sr)];
             }
             out_col_major[col_off + as<usize>(r)] = acc;
         }
     }
     return Error::ok();
+}
+
+Error gaussian_filter_2d(MatRef<f64> in, f64 sigma, i32 filter_size, bool symmetric_pad,
+                         MutMatRef<f64> out, Allocator* alloc) {
+    return gaussian_filter_2d_aniso(in, sigma, sigma, filter_size, filter_size, symmetric_pad,
+                                    out, alloc);
 }
 
 Error stretchlim_unit(VolRef<f64> unit_planar_vol, i32 nbins, f64 low_tol, f64 high_tol,
@@ -355,11 +384,11 @@ Error clahe_2d(MatRef<f64> img_mat, const ClaheOptions& opts, MutMatRef<f64> out
         }
     }
 
-    const f64 inv_span = as<f64>(nbins) / (in_max - in_min);
+    const f64 scale_bin = (in_max > in_min) ? (as<f64>(nbins - 1) / (in_max - in_min)) : 0.0;
     auto bin_of = [&](f64 v) noexcept -> i32 {
         if (is_nan(v) || v <= in_min) return 0;
         if (v >= in_max) return nbins - 1;
-        i32 b = as<i32>((v - in_min) * inv_span);
+        i32 b = as<i32>(keel::round((v - in_min) * scale_bin));
         if (b < 0) b = 0;
         if (b >= nbins) b = nbins - 1;
         return b;
@@ -386,10 +415,12 @@ Error clahe_2d(MatRef<f64> img_mat, const ClaheOptions& opts, MutMatRef<f64> out
             clip_histogram(hist.data(), nbins, clip_count);
             f64* lut =
                 luts.data() + (as<usize>(tr) * as<usize>(num_tiles_c) + as<usize>(tc)) * as<usize>(nbins);
+            const bool round_lut = (out_max - out_min > 1.5);
             f64 cum = 0.0;
             for (i32 b = 0; b < nbins; ++b) {
                 cum += hist[as<usize>(b)];
-                lut[b] = map_probability(cum / num_pix, dist, alpha, out_min, out_max);
+                const f64 mp = map_probability(cum / num_pix, dist, alpha, out_min, out_max);
+                lut[b] = round_lut ? keel::round(mp) : mp;
             }
         }
     }
@@ -614,6 +645,77 @@ Result<f64> multithresh_otsu(ArrayRef<f64> data, i32 num_levels, bool integer_sc
             const f64 s = m_pre[hi + 1] - m_pre[lo];
             return s * s / w;
         };
+        if (num_levels == 3) {
+            f64 best = -Limits<f64>::infinity();
+            f64 sum_t1_all = 0.0, sum_t2_all = 0.0, sum_t3_all = 0.0;
+            f64 total_ties = 0.0;
+            for (i32 t2 = 1; t2 < kBins - 1; ++t2) {
+                if (o_pre[t2 + 1] - o_pre[0] <= 0.0 || o_pre[kBins] - o_pre[t2 + 1] <= 0.0) continue;
+                f64 best_l = -Limits<f64>::infinity();
+                f64 sum_t1 = 0.0;
+                f64 cnt_l = 0.0;
+                for (i32 t1 = 0; t1 < t2; ++t1) {
+                    if (o_pre[t1 + 1] - o_pre[0] <= 0.0 || o_pre[t2 + 1] - o_pre[t1 + 1] <= 0.0) continue;
+                    const f64 sl = seg_score(0, t1) + seg_score(t1 + 1, t2);
+                    if (cnt_l == 0.0) {
+                        best_l = sl; sum_t1 = as<f64>(t1); cnt_l = 1.0;
+                    } else {
+                        const f64 tl = 1e-12 * max(1.0, keel::abs(best_l));
+                        if (sl > best_l + tl) {
+                            best_l = sl; sum_t1 = as<f64>(t1); cnt_l = 1.0;
+                        } else if (keel::abs(sl - best_l) <= tl) {
+                            sum_t1 += as<f64>(t1); cnt_l += 1.0;
+                        }
+                    }
+                }
+                f64 best_r = -Limits<f64>::infinity();
+                f64 sum_t3 = 0.0;
+                f64 cnt_r = 0.0;
+                for (i32 t3 = t2 + 1; t3 < kBins - 1; ++t3) {
+                    if (o_pre[t3 + 1] - o_pre[t2 + 1] <= 0.0 || o_pre[kBins] - o_pre[t3 + 1] <= 0.0) continue;
+                    const f64 sr = seg_score(t2 + 1, t3) + seg_score(t3 + 1, kBins - 1);
+                    if (cnt_r == 0.0) {
+                        best_r = sr; sum_t3 = as<f64>(t3); cnt_r = 1.0;
+                    } else {
+                        const f64 tr = 1e-12 * max(1.0, keel::abs(best_r));
+                        if (sr > best_r + tr) {
+                            best_r = sr; sum_t3 = as<f64>(t3); cnt_r = 1.0;
+                        } else if (keel::abs(sr - best_r) <= tr) {
+                            sum_t3 += as<f64>(t3); cnt_r += 1.0;
+                        }
+                    }
+                }
+                if (cnt_l <= 0.0 || cnt_r <= 0.0) continue;
+                const f64 s = best_l + best_r - mu_t * mu_t;
+                const f64 w = cnt_l * cnt_r;
+                if (total_ties == 0.0) {
+                    best = s;
+                    sum_t1_all = sum_t1 * cnt_r;
+                    sum_t2_all = as<f64>(t2) * w;
+                    sum_t3_all = sum_t3 * cnt_l;
+                    total_ties = w;
+                } else {
+                    const f64 tg = 1e-12 * max(1.0, keel::abs(best));
+                    if (s > best + tg) {
+                        best = s;
+                        sum_t1_all = sum_t1 * cnt_r;
+                        sum_t2_all = as<f64>(t2) * w;
+                        sum_t3_all = sum_t3 * cnt_l;
+                        total_ties = w;
+                    } else if (keel::abs(s - best) <= tg) {
+                        sum_t1_all += sum_t1 * cnt_r;
+                        sum_t2_all += as<f64>(t2) * w;
+                        sum_t3_all += sum_t3 * cnt_l;
+                        total_ties += w;
+                    }
+                }
+            }
+            const f64 den = (total_ties > 0.0) ? total_ties : 1.0;
+            thresh_bins[0] = sum_t1_all / den;
+            thresh_bins[1] = sum_t2_all / den;
+            thresh_bins[2] = sum_t3_all / den;
+            best_var = best;
+        } else {
         ArenaTemp scratch = keel::get_scratch(alloc);
         Allocator* sa = scratch.allocator();
         const i32 K = num_levels + 1;
@@ -645,6 +747,7 @@ Result<f64> multithresh_otsu(ArrayRef<f64> data, i32 num_levels, bool integer_sc
         }
         for (i32 k = 0; k < num_levels; ++k) thresh_bins[k] = as<f64>(bounds[k]);
         best_var = dp[as<usize>(K * kBins + (kBins - 1))] - mu_t * mu_t;
+        }
     }
 
     for (i32 k = 0; k < num_levels; ++k) {
@@ -660,6 +763,111 @@ Result<f64> multithresh_otsu(ArrayRef<f64> data, i32 num_levels, bool integer_sc
         denom += p * d * d;
     }
     return (denom > 0.0 && is_finite(best_var)) ? (best_var / denom) : 0.0;
+}
+
+Error imhist_indexed(ArrayRef<f64> x_vals, bool is_zero_based_int, usize ncolors,
+                     MutArrayRef<f64> counts, MutArrayRef<f64> bins) noexcept {
+    if (ncolors == 0u || counts.size() != ncolors || bins.size() != ncolors) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    for (usize i = 0u; i < ncolors; ++i) {
+        counts[i] = 0.0;
+        bins[i] = as<f64>(is_zero_based_int ? i : (i + 1u));
+    }
+    const i64 hi = as<i64>(ncolors - 1u);
+    for (usize i = 0u; i < x_vals.size(); ++i) {
+        const f64 v = x_vals[i];
+        if (is_nan(v)) continue;
+        const f64 f = keel::floor(v);
+        i64 idx = is_zero_based_int ? as<i64>(f) : (as<i64>(f) - 1);
+        if (idx < 0) idx = 0;
+        if (idx > hi) idx = hi;
+        counts[as<usize>(idx)] += 1.0;
+    }
+    return Error::ok();
+}
+
+Error histeq_match_hgram(ArrayRef<f64> unit_in, ArrayRef<f64> hgram, i32 npts,
+                         MutArrayRef<f64> unit_out, MutArrayRef<f64> out_T,
+                         Allocator* alloc) {
+    const usize nbins_u = hgram.size();
+    const i32 nbins = as<i32>(nbins_u);
+    if (nbins_u < 2u || npts < 2 || unit_in.size() != unit_out.size()) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    if (!out_T.empty() && out_T.size() != as<usize>(npts)) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    f64 sum_h = 0.0;
+    for (usize b = 0u; b < nbins_u; ++b) {
+        const f64 h = hgram[b];
+        if (!is_finite(h) || h < 0.0) return Error{ErrorCode::InvalidArgument, 0};
+        sum_h += h;
+    }
+    if (!(sum_h > 0.0)) return Error{ErrorCode::InvalidArgument, 0};
+
+    const usize ni = unit_in.size();
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Allocator* sa = scratch.allocator();
+
+    if (ni == 0u) {
+        for (i32 j = 0; j < as<i32>(out_T.size()); ++j) {
+            out_T[as<usize>(j)] = as<f64>(j) / as<f64>(npts - 1);
+        }
+        return Error::ok();
+    }
+
+    const f64 scale = as<f64>(ni) / sum_h;
+    Array<f64> cumd(nbins_u, 0.0, sa);
+    {
+        f64 acc = 0.0;
+        for (i32 b = 0; b < nbins; ++b) {
+            acc += hgram[as<usize>(b)] * scale;
+            cumd[as<usize>(b)] = acc;
+        }
+    }
+
+    Array<f64> nn(as<usize>(npts), 0.0, sa);
+    for (usize i = 0u; i < ni; ++i) {
+        if (!is_nan(unit_in[i])) nn[as<usize>(level_of_unit(unit_in[i], npts))] += 1.0;
+    }
+    Array<f64> cum(as<usize>(npts), 0.0, sa);
+    {
+        f64 acc = 0.0;
+        for (i32 j = 0; j < npts; ++j) {
+            acc += nn[as<usize>(j)];
+            cum[as<usize>(j)] = acc;
+        }
+    }
+
+    const f64 clamp_thr = -as<f64>(ni) * keel::sqrt(Limits<f64>::kEpsilon);
+    const f64 denom = as<f64>(nbins - 1);
+    Array<f64> T(as<usize>(npts), 0.0, sa);
+    for (i32 j = 0; j < npts; ++j) {
+        const f64 tol = (j == 0 || j == npts - 1) ? 0.0 : (nn[as<usize>(j)] * 0.5);
+        const f64 base = tol - cum[as<usize>(j)];
+        f64 best = 0.0;
+        i32 bi = 0;
+        bool have = false;
+        for (i32 i = 0; i < nbins; ++i) {
+            f64 e = cumd[as<usize>(i)] + base;
+            if (e < clamp_thr) e = as<f64>(ni);
+            if (!have || e < best) {
+                best = e;
+                bi = i;
+                have = true;
+            }
+        }
+        T[as<usize>(j)] = as<f64>(bi) / denom;
+    }
+
+    if (!out_T.empty()) {
+        for (i32 j = 0; j < npts; ++j) out_T[as<usize>(j)] = T[as<usize>(j)];
+    }
+    for (usize i = 0u; i < ni; ++i) {
+        unit_out[i] = is_nan(unit_in[i]) ? kNaN : T[as<usize>(level_of_unit(unit_in[i], npts))];
+    }
+    return Error::ok();
 }
 
 Error imhistmatch_unit(ArrayRef<f64> in_unit, ArrayRef<f64> ref_unit, i32 npts, i32 nbins,
@@ -685,60 +893,156 @@ Error imhistmatch_unit(ArrayRef<f64> in_unit, ArrayRef<f64> ref_unit, i32 npts, 
     Allocator* sa = scratch.allocator();
     Array<f64> hgram(as<usize>(nbins), 0.0, sa);
     for (usize i = 0; i < nr; ++i) {
-        hgram[as<usize>(level_of_unit(ref_unit[i], nbins))] += 1.0;
+        if (!is_nan(ref_unit[i])) hgram[as<usize>(level_of_unit(ref_unit[i], nbins))] += 1.0;
     }
     if (!out_hgram.empty()) {
         for (i32 b = 0; b < nbins; ++b) out_hgram[as<usize>(b)] = hgram[as<usize>(b)];
     }
+    return histeq_match_hgram(in_unit, hgram.as_ref(), npts, out_unit, {}, alloc);
+}
 
-    f64 sum_h = 0.0;
-    for (i32 b = 0; b < nbins; ++b) sum_h += hgram[as<usize>(b)];
-    const f64 scale = (sum_h > 0.0) ? (as<f64>(ni) / sum_h) : 0.0;
-    Array<f64> cumd(as<usize>(nbins), 0.0, sa);
-    {
-        f64 acc = 0.0;
-        for (i32 b = 0; b < nbins; ++b) {
-            acc += hgram[as<usize>(b)] * scale;
-            cumd[as<usize>(b)] = acc;
+Error adaptthresh_nd(VolRef<f64> unit_vol, f64 sensitivity,
+                     i32 nh_r, i32 nh_c, i32 nh_p,
+                     AdaptThreshStat stat, bool dark_foreground,
+                     MutVolRef<f64> out, Allocator* alloc) {
+    if (unit_vol.empty() || out.extent(0) != unit_vol.extent(0) ||
+        out.extent(1) != unit_vol.extent(1) || out.extent(2) != unit_vol.extent(2)) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    if (!(sensitivity >= 0.0 && sensitivity <= 1.0)) return Error{ErrorCode::InvalidArgument, 0};
+    const usize H = unit_vol.extent(0);
+    const usize W = unit_vol.extent(1);
+    const usize P = unit_vol.extent(2);
+    const usize plane = H * W;
+    const usize n = plane * P;
+
+    auto resolve_nh = [](i32 v, usize dim) noexcept -> i32 {
+        if (v > 0) return ((v & 1) == 0) ? (v + 1) : v;
+        i32 d = 2 * as<i32>(dim / 16u) + 1;
+        return (d < 1) ? 1 : d;
+    };
+    nh_r = resolve_nh(nh_r, H);
+    nh_c = resolve_nh(nh_c, W);
+    nh_p = (P == 1u) ? 1 : resolve_nh(nh_p, P);
+
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Allocator* sa = scratch.allocator();
+    Array<f64> local_stat(n, 0.0, sa);
+    const f64* src = unit_vol.data();
+
+    const i32 ih = as<i32>(H), iw = as<i32>(W), ip = as<i32>(P);
+    const i32 hr = (nh_r - 1) / 2;
+    const i32 hc = (nh_c - 1) / 2;
+    const i32 hp = (nh_p - 1) / 2;
+
+    if (stat == AdaptThreshStat::Gaussian) {
+        const f64 sig_r = as<f64>(nh_r), sig_c = as<f64>(nh_c);
+        const i32 fs_r = 2 * as<i32>(keel::ceil(2.0 * sig_r)) + 1;
+        const i32 fs_c = 2 * as<i32>(keel::ceil(2.0 * sig_c)) + 1;
+        Array<f64> tmp2d(n, 0.0, sa);
+        for (usize p = 0u; p < P; ++p) {
+            KEEL_TRY(gaussian_filter_2d_aniso(
+                MatRef<f64>(ArrayRef<f64>(src + p * plane, plane), H, W),
+                sig_r, sig_c, fs_r, fs_c, false,
+                MutMatRef<f64>(MutArrayRef<f64>(tmp2d.data() + p * plane, plane), H, W), sa));
         }
-    }
-
-    Array<f64> nn(as<usize>(npts), 0.0, sa);
-    for (usize i = 0; i < ni; ++i) {
-        nn[as<usize>(level_of_unit(in_unit[i], npts))] += 1.0;
-    }
-    Array<f64> cum(as<usize>(npts), 0.0, sa);
-    {
-        f64 acc = 0.0;
-        for (i32 j = 0; j < npts; ++j) {
-            acc += nn[as<usize>(j)];
-            cum[as<usize>(j)] = acc;
-        }
-    }
-
-    const f64 clamp_thr = -as<f64>(ni) * keel::sqrt(Limits<f64>::kEpsilon);
-    const f64 denom = (nbins > 1) ? as<f64>(nbins - 1) : 1.0;
-    Array<f64> T(as<usize>(npts), 0.0, sa);
-    for (i32 j = 0; j < npts; ++j) {
-        const f64 tol = (j == 0 || j == npts - 1) ? 0.0 : (nn[as<usize>(j)] * 0.5);
-        const f64 base = tol - cum[as<usize>(j)];
-        f64 best = 0.0;
-        i32 bi = 0;
-        bool have = false;
-        for (i32 i = 0; i < nbins; ++i) {
-            f64 e = cumd[as<usize>(i)] + base;
-            if (e < clamp_thr) e = as<f64>(ni);
-            if (!have || e < best) {
-                best = e;
-                bi = i;
-                have = true;
+        if (P == 1u || nh_p <= 1) {
+            for (usize i = 0u; i < n; ++i) local_stat[i] = tmp2d[i];
+        } else {
+            const f64 sig_p = as<f64>(nh_p);
+            const i32 fs_p = 2 * as<i32>(keel::ceil(2.0 * sig_p)) + 1;
+            const i32 hgp = (fs_p - 1) / 2;
+            const f64 cx = as<f64>(fs_p - 1) / 2.0;
+            const f64 inv2s2 = 1.0 / (2.0 * sig_p * sig_p);
+            Array<f64> gp(as<usize>(fs_p), 0.0, sa);
+            f64 gsum = 0.0;
+            for (i32 k = 0; k < fs_p; ++k) {
+                const f64 d = as<f64>(k) - cx;
+                gp[as<usize>(k)] = keel::exp(-d * d * inv2s2);
+                gsum += gp[as<usize>(k)];
+            }
+            for (i32 k = 0; k < fs_p; ++k) gp[as<usize>(k)] /= gsum;
+            for (i32 p = 0; p < ip; ++p) {
+                const usize dst_off = as<usize>(p) * plane;
+                for (usize i = 0u; i < plane; ++i) {
+                    f64 acc = 0.0;
+                    for (i32 k = 0; k < fs_p; ++k) {
+                        const i32 sp = clamp_idx(p + k - hgp, ip);
+                        acc += gp[as<usize>(k)] * tmp2d[as<usize>(sp) * plane + i];
+                    }
+                    local_stat[dst_off + i] = acc;
+                }
             }
         }
-        T[as<usize>(j)] = as<f64>(bi) / denom;
+    } else if (stat == AdaptThreshStat::Mean) {
+        Array<f64> t1(n, 0.0, sa);
+        Array<f64> t2(n, 0.0, sa);
+        const f64 inv_r = 1.0 / as<f64>(nh_r);
+        const f64 inv_c = 1.0 / as<f64>(nh_c);
+        const f64 inv_p = 1.0 / as<f64>(nh_p);
+        for (i32 p = 0; p < ip; ++p) {
+            const usize poff = as<usize>(p) * plane;
+            for (i32 c = 0; c < iw; ++c) {
+                const usize coff = poff + as<usize>(c) * H;
+                for (i32 r = 0; r < ih; ++r) {
+                    f64 acc = 0.0;
+                    for (i32 dr = -hr; dr <= hr; ++dr) acc += src[coff + as<usize>(clamp_idx(r + dr, ih))];
+                    t1[coff + as<usize>(r)] = acc * inv_r;
+                }
+            }
+        }
+        for (i32 p = 0; p < ip; ++p) {
+            const usize poff = as<usize>(p) * plane;
+            for (i32 c = 0; c < iw; ++c) {
+                const usize coff = poff + as<usize>(c) * H;
+                for (i32 r = 0; r < ih; ++r) {
+                    f64 acc = 0.0;
+                    for (i32 dc = -hc; dc <= hc; ++dc) acc += t1[poff + as<usize>(clamp_idx(c + dc, iw)) * H + as<usize>(r)];
+                    t2[coff + as<usize>(r)] = acc * inv_c;
+                }
+            }
+        }
+        if (P == 1u || nh_p == 1) {
+            for (usize i = 0u; i < n; ++i) local_stat[i] = t2[i];
+        } else {
+            for (i32 p = 0; p < ip; ++p) {
+                const usize poff = as<usize>(p) * plane;
+                for (usize i = 0u; i < plane; ++i) {
+                    f64 acc = 0.0;
+                    for (i32 dp = -hp; dp <= hp; ++dp) acc += t2[as<usize>(clamp_idx(p + dp, ip)) * plane + i];
+                    local_stat[poff + i] = acc * inv_p;
+                }
+            }
+        }
+    } else {
+        const usize wsize = as<usize>(nh_r) * as<usize>(nh_c) * as<usize>(nh_p);
+        Array<f64> win(wsize, 0.0, sa);
+        for (i32 p = 0; p < ip; ++p) {
+            const usize poff = as<usize>(p) * plane;
+            for (i32 c = 0; c < iw; ++c) {
+                const usize coff = poff + as<usize>(c) * H;
+                for (i32 r = 0; r < ih; ++r) {
+                    usize k = 0u;
+                    for (i32 dp = -hp; dp <= hp; ++dp) {
+                        const usize sp = as<usize>(sym_half_idx(p + dp, ip)) * plane;
+                        for (i32 dc = -hc; dc <= hc; ++dc) {
+                            const usize sc = sp + as<usize>(sym_half_idx(c + dc, iw)) * H;
+                            for (i32 dr = -hr; dr <= hr; ++dr) {
+                                win[k++] = src[sc + as<usize>(sym_half_idx(r + dr, ih))];
+                            }
+                        }
+                    }
+                    keel::sort(win.data(), win.data() + wsize);
+                    local_stat[coff + as<usize>(r)] = win[wsize / 2u];
+                }
+            }
+        }
     }
 
-    for (usize i = 0; i < ni; ++i) {
-        out_unit[i] = T[as<usize>(level_of_unit(in_unit[i], npts))];
+    const f64 scale = dark_foreground ? (0.4 + sensitivity) : (1.6 - sensitivity);
+    f64* out_ptr = out.data();
+    for (usize i = 0u; i < n; ++i) {
+        out_ptr[i] = clamp(local_stat[i] * scale, 0.0, 1.0);
     }
     return Error::ok();
 }
@@ -748,38 +1052,16 @@ Error adaptthresh_2d(MatRef<f64> unit_img, f64 sensitivity, i32 neighborhood, bo
     if (unit_img.empty() || out.rows() != unit_img.rows() || out.cols() != unit_img.cols()) {
         return Error{ErrorCode::InvalidArgument, 0};
     }
-    if (!(sensitivity >= 0.0 && sensitivity <= 1.0)) return Error{ErrorCode::InvalidArgument, 0};
-    const usize height = unit_img.rows();
-    const usize width = unit_img.cols();
-    const usize n = unit_img.size();
-    f64* out_col_major = out.data();
-
-    if (neighborhood <= 0) {
-        const i32 dim = as<i32>(min(height, width));
-        neighborhood = 2 * (dim / 16) + 1;
-    }
-    if ((neighborhood & 1) == 0) neighborhood += 1;
-
-    ArenaTemp scratch = keel::get_scratch(alloc);
-    Array<f64> local_stat(n, 0.0, scratch.allocator());
-    MutMatRef<f64> ls_mat(local_stat.as_mut_ref(), height, width);
-    if (gaussian) {
-        const f64 sigma = as<f64>(neighborhood) / 6.0;
-        KEEL_TRY(gaussian_filter_2d(unit_img, sigma, neighborhood, false, ls_mat,
-                                    scratch.allocator()));
-    } else {
-        KEEL_TRY(box_filter_2d_replicate(unit_img, neighborhood, ls_mat, scratch.allocator()));
-    }
-
-    const f64 scale = 1.6 - sensitivity;
-    for (usize i = 0; i < n; ++i) {
-        out_col_major[i] = clamp(local_stat[i] * scale, 0.0, 1.0);
-    }
-    return Error::ok();
+    const AdaptThreshStat st = gaussian ? AdaptThreshStat::Gaussian : AdaptThreshStat::Mean;
+    return adaptthresh_nd(
+        VolRef<f64>(ArrayRef<f64>(unit_img.data(), unit_img.size()), unit_img.rows(), unit_img.cols(), 1u),
+        sensitivity, neighborhood, neighborhood, 1, st, false,
+        MutVolRef<f64>(MutArrayRef<f64>(out.data(), out.size()), out.rows(), out.cols(), 1u), alloc);
 }
 
-Error flatfield_2d(VolRef<f64> unit_planar, f64 sigma, MatRef<u8> mask, MutVolRef<f64> out_planar,
-                   Allocator* alloc) {
+Error flatfield_2d_ex(VolRef<f64> unit_planar, f64 sigma_r, f64 sigma_c,
+                      i32 filter_size_r, i32 filter_size_c, MatRef<u8> mask,
+                      MutVolRef<f64> out_planar, Allocator* alloc) {
     if (unit_planar.empty() || out_planar.extent(0) != unit_planar.extent(0) ||
         out_planar.extent(1) != unit_planar.extent(1) ||
         out_planar.extent(2) != unit_planar.extent(2)) {
@@ -792,49 +1074,78 @@ Error flatfield_2d(VolRef<f64> unit_planar, f64 sigma, MatRef<u8> mask, MutVolRe
     if (!mask.empty() && (mask.rows() != height || mask.cols() != width)) {
         return Error{ErrorCode::InvalidArgument, 0};
     }
-    if (!is_finite(sigma) || !(sigma > 0.0) || sigma > 1e6) {
+    if (!is_finite(sigma_r) || !(sigma_r > 0.0) || sigma_r > 1e6 ||
+        !is_finite(sigma_c) || !(sigma_c > 0.0) || sigma_c > 1e6) {
         return Error{ErrorCode::InvalidArgument, 0};
     }
-
-    i32 filter_size = 2 * as<i32>(keel::ceil(2.0 * sigma)) + 1;
-    if (filter_size < 3) filter_size = 3;
 
     const bool have_mask = !mask.empty();
     const u8* mask_col_major = mask.data();
     ArenaTemp scratch = keel::get_scratch(alloc);
-    Array<f64> blurred(plane, 0.0, scratch.allocator());
+    Allocator* sa = scratch.allocator();
+    Array<f64> blurred(plane, 0.0, sa);
     constexpr f64 kEps = 1e-12;
 
-    for (usize p = 0; p < pages; ++p) {
-        const ArrayRef<f64> ap(unit_planar.data() + p * plane, plane);
-        KEEL_TRY(gaussian_filter_2d(MatRef<f64>(ap, height, width), sigma, filter_size, true,
-                                    MutMatRef<f64>(blurred.as_mut_ref(), height, width),
-                                    scratch.allocator()));
-
-        f64 mean_a = 0.0;
+    auto masked_mean = [&](ArrayRef<f64> arr) noexcept -> f64 {
         if (have_mask) {
-            usize cnt = 0;
+            usize cnt = 0u;
             f64 acc = 0.0;
-            for (usize i = 0; i < plane; ++i) {
-                if (mask_col_major[i] != 0) {
-                    acc += ap[i];
+            for (usize i = 0u; i < plane; ++i) {
+                if (mask_col_major[i] != 0u) {
+                    acc += arr[i];
                     ++cnt;
                 }
             }
-            mean_a = (cnt > 0) ? (acc / as<f64>(cnt)) : 0.0;
-        } else {
-            f64 acc = 0.0;
-            for (usize i = 0; i < plane; ++i) acc += ap[i];
-            mean_a = acc / as<f64>(plane);
+            return (cnt > 0u) ? (acc / as<f64>(cnt)) : 0.0;
         }
+        f64 acc = 0.0;
+        for (usize i = 0u; i < plane; ++i) acc += arr[i];
+        return acc / as<f64>(plane);
+    };
 
+    if (pages == 3u) {
+        Array<f64> vchan(plane, 0.0, sa);
+        const f64* rp = unit_planar.data();
+        const f64* gp = rp + plane;
+        const f64* bp = gp + plane;
+        for (usize i = 0u; i < plane; ++i) {
+            vchan[i] = max(rp[i], max(gp[i], bp[i]));
+        }
+        KEEL_TRY(gaussian_filter_2d_aniso(
+            MatRef<f64>(vchan.as_ref(), height, width), sigma_r, sigma_c,
+            filter_size_r, filter_size_c, true,
+            MutMatRef<f64>(blurred.as_mut_ref(), height, width), sa));
+        const f64 mean_v = masked_mean(vchan.as_ref());
+        for (usize p = 0u; p < 3u; ++p) {
+            const f64* ap = unit_planar.data() + p * plane;
+            f64* op = out_planar.data() + p * plane;
+            for (usize i = 0u; i < plane; ++i) {
+                const f64 f = blurred[i];
+                op[i] = (f > kEps) ? (ap[i] * mean_v / f) : ap[i];
+            }
+        }
+        return Error::ok();
+    }
+
+    for (usize p = 0u; p < pages; ++p) {
+        const ArrayRef<f64> ap(unit_planar.data() + p * plane, plane);
+        KEEL_TRY(gaussian_filter_2d_aniso(
+            MatRef<f64>(ap, height, width), sigma_r, sigma_c,
+            filter_size_r, filter_size_c, true,
+            MutMatRef<f64>(blurred.as_mut_ref(), height, width), sa));
+        const f64 mean_a = masked_mean(ap);
         f64* op = out_planar.data() + p * plane;
-        for (usize i = 0; i < plane; ++i) {
+        for (usize i = 0u; i < plane; ++i) {
             const f64 f = blurred[i];
             op[i] = (f > kEps) ? (ap[i] * mean_a / f) : ap[i];
         }
     }
     return Error::ok();
+}
+
+Error flatfield_2d(VolRef<f64> unit_planar, f64 sigma, MatRef<u8> mask, MutVolRef<f64> out_planar,
+                   Allocator* alloc) {
+    return flatfield_2d_ex(unit_planar, sigma, sigma, 0, 0, mask, out_planar, alloc);
 }
 
 Error wcodemat(VolRef<f64> x, i32 nb, WcodematMode mode, bool absol, MutVolRef<f64> out) noexcept {

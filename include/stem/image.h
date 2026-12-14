@@ -420,6 +420,20 @@ struct PlanarColormap {
 [[nodiscard]] Result<f64> ssim(MatRef<f64> a, MatRef<f64> b, f64 dynamic_range = 1.0,
                                Allocator* alloc = nullptr);
 
+struct SsimOptions {
+    f64 radius = 1.5;
+    f64 dynamic_range = 1.0;
+    f64 exponents[3] = {1.0, 1.0, 1.0};
+    bool use_custom_consts = false;
+    f64 reg[3] = {0.0, 0.0, 0.0};
+};
+
+// 2D/3D Structural Similarity Index with configurable Gaussian radius, dynamic range,
+// exponents, regularization constants, and optional per-element local SSIM map.
+[[nodiscard]] Result<f64> ssim_nd(VolRef<f64> a, VolRef<f64> b, bool is_3d,
+                                  const SsimOptions& opts, MutVolRef<f64> out_map,
+                                  Allocator* alloc = nullptr);
+
 // ============================================================================
 // Histograms & Thresholding
 // ============================================================================
@@ -465,6 +479,12 @@ struct GlcmProps {
                                  f64 g_high, bool symmetric, MutMatRef<f64> out_glcm,
                                  Allocator* alloc = nullptr);
 
+// Multi-offset gray-level co-occurrence matrix (`num_levels x num_levels x P`) with optional scaled image `SI`.
+[[nodiscard]] Error graycomatrix_multi(MatRef<f64> img, i32 num_levels, ArrayRef<i32> off_r,
+                                       ArrayRef<i32> off_c, f64 g_low, f64 g_high, bool symmetric,
+                                       MutVolRef<f64> out_glcm, MutMatRef<f64> out_si_opt,
+                                       Allocator* alloc = nullptr);
+
 // Haralick summary statistics on a square `num_levels x num_levels` GLCM.
 [[nodiscard]] Result<GlcmProps> graycoprops(MatRef<f64> glcm) noexcept;
 
@@ -490,6 +510,51 @@ enum class RgbColorSpace : u8 {
                                       Color3 illuminant_rgb01, ChromAdaptMethod method,
                                       RgbColorSpace color_space, MutArrayRef<f64> out_r,
                                       MutArrayRef<f64> out_g, MutArrayRef<f64> out_b) noexcept;
+
+// Parameterized CIE XYZ <-> Lab <-> RGB conversions supporting ColorSpace and WhitePoint.
+[[nodiscard]] Error rgb_to_xyz_planar_ex(ArrayRef<f64> r, ArrayRef<f64> g, ArrayRef<f64> b,
+                                         RgbColorSpace cs, const f64 wp[3],
+                                         MutArrayRef<f64> out_x, MutArrayRef<f64> out_y,
+                                         MutArrayRef<f64> out_z) noexcept;
+[[nodiscard]] Error xyz_to_rgb_planar_ex(ArrayRef<f64> x, ArrayRef<f64> y, ArrayRef<f64> z,
+                                         RgbColorSpace cs, const f64 wp[3],
+                                         MutArrayRef<f64> out_r, MutArrayRef<f64> out_g,
+                                         MutArrayRef<f64> out_b) noexcept;
+[[nodiscard]] Error xyz_to_lab_planar_ex(ArrayRef<f64> x, ArrayRef<f64> y, ArrayRef<f64> z,
+                                         const f64 wp[3], MutArrayRef<f64> out_l,
+                                         MutArrayRef<f64> out_a, MutArrayRef<f64> out_b) noexcept;
+[[nodiscard]] Error lab_to_xyz_planar_ex(ArrayRef<f64> l, ArrayRef<f64> a, ArrayRef<f64> b,
+                                         const f64 wp[3], MutArrayRef<f64> out_x,
+                                         MutArrayRef<f64> out_y, MutArrayRef<f64> out_z) noexcept;
+[[nodiscard]] Error rgb_to_lab_planar_ex(ArrayRef<f64> r, ArrayRef<f64> g, ArrayRef<f64> b,
+                                         RgbColorSpace cs, const f64 wp[3],
+                                         MutArrayRef<f64> out_l, MutArrayRef<f64> out_a,
+                                         MutArrayRef<f64> out_b) noexcept;
+[[nodiscard]] Error lab_to_rgb_planar_ex(ArrayRef<f64> l, ArrayRef<f64> a, ArrayRef<f64> b,
+                                         RgbColorSpace cs, const f64 wp[3],
+                                         MutArrayRef<f64> out_r, MutArrayRef<f64> out_g,
+                                         MutArrayRef<f64> out_b) noexcept;
+
+// Color-space aware gamma linearization and encoding (`rgb2lin` / `lin2rgb`).
+[[nodiscard]] Error rgb_to_lin_planar_ex(ArrayRef<f64> in, RgbColorSpace cs,
+                                         MutArrayRef<f64> out) noexcept;
+[[nodiscard]] Error lin_to_rgb_planar_ex(ArrayRef<f64> in, RgbColorSpace cs,
+                                         MutArrayRef<f64> out) noexcept;
+
+// RGB -> indexed colormap mapping (nodither / Floyd-Steinberg dither), uniform tolerance,
+// and Wu minimum-variance color quantization (`out_map` is `K x 3` column-major).
+[[nodiscard]] Error rgb2ind_map(ArrayRef<f64> r, ArrayRef<f64> g, ArrayRef<f64> b,
+                                usize height, usize width, ArrayRef<f64> map_r,
+                                ArrayRef<f64> map_g, ArrayRef<f64> map_b, bool dither,
+                                MutArrayRef<u32> out_idx, Allocator* alloc = nullptr);
+[[nodiscard]] Result<usize> rgb2ind_uniform_tol(ArrayRef<f64> r, ArrayRef<f64> g, ArrayRef<f64> b,
+                                                usize height, usize width, f64 tol, bool dither,
+                                                MutArrayRef<u32> out_idx, Array<f64>& out_map,
+                                                Allocator* alloc = nullptr);
+[[nodiscard]] Result<usize> rgb2ind_minvar_quant(ArrayRef<f64> r, ArrayRef<f64> g, ArrayRef<f64> b,
+                                                 usize height, usize width, usize max_colors,
+                                                 bool dither, MutArrayRef<u32> out_idx,
+                                                 Array<f64>& out_map, Allocator* alloc = nullptr);
 
 // ============================================================================
 // 3D Filter Kernels & 2D Windowed FIR Design
@@ -569,6 +634,9 @@ enum class ColorDiffStandard : u8 {
 [[nodiscard]] Result<Color3> illumpca_planar(ArrayRef<f64> r, ArrayRef<f64> g, ArrayRef<f64> b,
                                              ByteRef mask = {}, f64 percentage = 3.5,
                                              Allocator* alloc = nullptr);
+[[nodiscard]] Result<Color3> illumpca_planar_f32(ArrayRef<f32> r, ArrayRef<f32> g, ArrayRef<f32> b,
+                                                 ByteRef mask = {}, f64 percentage = 3.5,
+                                                 Allocator* alloc = nullptr);
 
 [[nodiscard]] f64 delta_e_94(Color3 lab1, Color3 lab2, f64 kL = 1.0, f64 kC = 1.0, f64 kH = 1.0,
                              f64 K1 = 0.045, f64 K2 = 0.015) noexcept;
@@ -599,6 +667,9 @@ struct Resize2DOptions {
     f64 scale_x = 0.0; // <= 0 uses exact ratio `out.cols() / in.cols()`
     ResizeKernel kernel = ResizeKernel::Cubic;
     bool antialias = true;
+    bool quantize_intermediate = false;
+    f64 quantize_min = 0.0;
+    f64 quantize_max = 0.0;
 };
 
 struct Resize3DOptions {
@@ -607,6 +678,9 @@ struct Resize3DOptions {
     f64 scale_z = 0.0; // <= 0 uses exact ratio `out.extent(2) / in.extent(2)`
     ResizeKernel kernel = ResizeKernel::Cubic;
     bool antialias = true;
+    bool quantize_intermediate = false;
+    f64 quantize_min = 0.0;
+    f64 quantize_max = 0.0;
 };
 
 // Column-major `in_h x in_w x channels` -> `out_h x out_w x channels`.
@@ -649,6 +723,12 @@ struct ImageDims2D {
     usize width = 0;
 };
 
+struct ImageDims3D {
+    usize height = 0;
+    usize width = 0;
+    usize depth = 0;
+};
+
 [[nodiscard]] ImageDims2D rotate_2d_dims(usize in_h, usize in_w, f64 angle_deg,
                                          bool crop = false) noexcept;
 
@@ -663,7 +743,33 @@ struct ImageDims2D {
                                     out.cols(), 1u));
 }
 
-[[nodiscard]] Error translate_2d(VolRef<f64> in, f64 dx, f64 dy, MutVolRef<f64> out) noexcept;
+struct Translate2DOptions {
+    f64 dx = 0.0;
+    f64 dy = 0.0;
+    RotateInterp interp = RotateInterp::Bilinear;
+    bool full_view = false;
+    ArrayRef<f64> fill_values; // empty => 0.0; size 1 => broadcast; size == C => per-channel
+};
+
+struct Translate3DOptions {
+    f64 dx = 0.0;
+    f64 dy = 0.0;
+    f64 dz = 0.0;
+    RotateInterp interp = RotateInterp::Bilinear;
+    bool full_view = false;
+    f64 fill_value = 0.0;
+};
+
+[[nodiscard]] ImageDims2D translate_2d_dims(usize in_h, usize in_w, f64 dx, f64 dy,
+                                            bool full_view) noexcept;
+[[nodiscard]] Error translate_2d(VolRef<f64> in, const Translate2DOptions& opts,
+                                 MutVolRef<f64> out) noexcept;
+[[nodiscard]] inline Error translate_2d(VolRef<f64> in, f64 dx, f64 dy, MutVolRef<f64> out) noexcept {
+    Translate2DOptions opts;
+    opts.dx = dx;
+    opts.dy = dy;
+    return translate_2d(in, opts, out);
+}
 [[nodiscard]] inline Error translate_2d(MatRef<f64> in, f64 dx, f64 dy,
                                         MutMatRef<f64> out) noexcept {
     if (in.empty() || out.empty()) return Error{ErrorCode::InvalidArgument, 0};
@@ -673,24 +779,45 @@ struct ImageDims2D {
                                        out.cols(), 1u));
 }
 
-[[nodiscard]] Error pyramid_reduce_2d(VolRef<f64> in, MutVolRef<f64> out,
+[[nodiscard]] ImageDims3D translate_3d_dims(usize in_h, usize in_w, usize in_d, f64 dx, f64 dy,
+                                            f64 dz, bool full_view) noexcept;
+[[nodiscard]] Error translate_3d(VolRef<f64> in, const Translate3DOptions& opts,
+                                 MutVolRef<f64> out) noexcept;
+
+struct PyramidOptions {
+    bool quantize_intermediate = false;
+    f64 quantize_min = 0.0;
+    f64 quantize_max = 0.0;
+};
+
+[[nodiscard]] Error pyramid_reduce_2d(VolRef<f64> in, const PyramidOptions& opts, MutVolRef<f64> out,
                                       Allocator* alloc = nullptr);
+[[nodiscard]] inline Error pyramid_reduce_2d(VolRef<f64> in, MutVolRef<f64> out,
+                                             Allocator* alloc = nullptr) {
+    return pyramid_reduce_2d(in, PyramidOptions{}, out, alloc);
+}
 [[nodiscard]] inline Error pyramid_reduce_2d(MatRef<f64> in, MutMatRef<f64> out,
                                              Allocator* alloc = nullptr) {
     if (in.empty() || out.empty()) return Error{ErrorCode::InvalidArgument, 0};
     return pyramid_reduce_2d(
         VolRef<f64>(ArrayRef<f64>(in.data(), in.size()), in.rows(), in.cols(), 1u),
+        PyramidOptions{},
         MutVolRef<f64>(MutArrayRef<f64>(out.data(), out.size()), out.rows(), out.cols(), 1u),
         alloc);
 }
 
-[[nodiscard]] Error pyramid_expand_2d(VolRef<f64> in, MutVolRef<f64> out,
+[[nodiscard]] Error pyramid_expand_2d(VolRef<f64> in, const PyramidOptions& opts, MutVolRef<f64> out,
                                       Allocator* alloc = nullptr);
+[[nodiscard]] inline Error pyramid_expand_2d(VolRef<f64> in, MutVolRef<f64> out,
+                                             Allocator* alloc = nullptr) {
+    return pyramid_expand_2d(in, PyramidOptions{}, out, alloc);
+}
 [[nodiscard]] inline Error pyramid_expand_2d(MatRef<f64> in, MutMatRef<f64> out,
                                              Allocator* alloc = nullptr) {
     if (in.empty() || out.empty()) return Error{ErrorCode::InvalidArgument, 0};
     return pyramid_expand_2d(
         VolRef<f64>(ArrayRef<f64>(in.data(), in.size()), in.rows(), in.cols(), 1u),
+        PyramidOptions{},
         MutVolRef<f64>(MutArrayRef<f64>(out.data(), out.size()), out.rows(), out.cols(), 1u),
         alloc);
 }
@@ -716,6 +843,9 @@ struct Kernel2D {
 
 [[nodiscard]] Error fsamp2(MatRef<f64> hd, MutMatRef<f64> out, Allocator* alloc = nullptr);
 [[nodiscard]] Error fsamp2(MatRef<c64> hd, MutMatRef<c64> out, Allocator* alloc = nullptr);
+[[nodiscard]] Error fsamp2_grid(ArrayRef<f64> f1, ArrayRef<f64> f2, ArrayRef<c64> hd,
+                              usize m_out, usize n_out, MutMatRef<c64> out,
+                              Allocator* alloc = nullptr);
 
 // Pass empty `t` for the default 3x3 McClellan transformation.
 [[nodiscard]] Result<Kernel2D> ftrans2(ArrayRef<f64> b, MatRef<f64> t = {},
@@ -790,6 +920,10 @@ using DehazeOptionsF32 = DehazeOptionsT<f32>;
 // ============================================================================
 
 // Separable 2D Gaussian blur (`symmetric_pad == false` => replicate, `true` => half-sample mirror).
+[[nodiscard]] Error gaussian_filter_2d_aniso(MatRef<f64> in, f64 sigma_r, f64 sigma_c,
+                                             i32 filter_size_r, i32 filter_size_c,
+                                             bool symmetric_pad, MutMatRef<f64> out,
+                                             Allocator* alloc = nullptr);
 [[nodiscard]] Error gaussian_filter_2d(MatRef<f64> in, f64 sigma, i32 filter_size,
                                        bool symmetric_pad, MutMatRef<f64> out,
                                        Allocator* alloc = nullptr);
@@ -814,6 +948,15 @@ using DehazeOptionsF32 = DehazeOptionsT<f32>;
 // Global histogram equalization on unit [0, 1] data.
 [[nodiscard]] Error histeq_unit(ArrayRef<f64> unit_in, i32 nbins, MutArrayRef<f64> unit_out,
                                 Allocator* alloc = nullptr);
+
+// Match `unit_in` histogram to target bin counts `hgram` (`out_T` optional length `npts`).
+[[nodiscard]] Error histeq_match_hgram(ArrayRef<f64> unit_in, ArrayRef<f64> hgram, i32 npts,
+                                       MutArrayRef<f64> unit_out, MutArrayRef<f64> out_T = {},
+                                       Allocator* alloc = nullptr);
+
+// Indexed image histogram (`counts` and `bins` must have size `ncolors`).
+[[nodiscard]] Error imhist_indexed(ArrayRef<f64> x_vals, bool is_zero_based_int, usize ncolors,
+                                   MutArrayRef<f64> counts, MutArrayRef<f64> bins) noexcept;
 
 enum class ClaheDistribution : u8 {
     Uniform = 0,
@@ -852,11 +995,24 @@ struct ClaheOptions {
                                      i32 nbins, MutArrayRef<f64> out_unit,
                                      MutArrayRef<f64> out_hgram = {}, Allocator* alloc = nullptr);
 
-// Locally adaptive threshold map on [0, 1] 2D image (`gaussian == false` => box mean).
+// Locally adaptive threshold map on [0, 1] 2D/3D image.
+enum class AdaptThreshStat : u8 {
+    Mean = 0,
+    Median,
+    Gaussian,
+};
+
+[[nodiscard]] Error adaptthresh_nd(VolRef<f64> unit_vol, f64 sensitivity,
+                                   i32 nh_r, i32 nh_c, i32 nh_p,
+                                   AdaptThreshStat stat, bool dark_foreground,
+                                   MutVolRef<f64> out, Allocator* alloc = nullptr);
 [[nodiscard]] Error adaptthresh_2d(MatRef<f64> unit_img, f64 sensitivity, i32 neighborhood,
                                    bool gaussian, MutMatRef<f64> out, Allocator* alloc = nullptr);
 
 // 2D flat-field illumination correction (`mask` may be empty or `height x width`).
+[[nodiscard]] Error flatfield_2d_ex(VolRef<f64> unit_planar, f64 sigma_r, f64 sigma_c,
+                                    i32 filter_size_r, i32 filter_size_c, MatRef<u8> mask,
+                                    MutVolRef<f64> out_planar, Allocator* alloc = nullptr);
 [[nodiscard]] Error flatfield_2d(VolRef<f64> unit_planar, f64 sigma, MatRef<u8> mask,
                                  MutVolRef<f64> out_planar, Allocator* alloc = nullptr);
 [[nodiscard]] inline Error flatfield_2d(MatRef<f64> unit_img, f64 sigma, MatRef<u8> mask,
@@ -897,15 +1053,21 @@ enum class WcodematMode : u8 {
 struct StrelMask {
     usize rows = 0;
     usize cols = 0;
-    Array<u8> mask; // 0/1 column-major (rows * cols)
+    usize pages = 1;
+    Array<u8> mask; // 0/1 column-major (rows * cols * pages)
 
     StrelMask() noexcept = default;
     explicit StrelMask(Allocator* alloc) noexcept : mask(alloc) {}
     StrelMask(usize rows_in, usize cols_in, Array<u8> mask_in) noexcept
-        : rows(rows_in), cols(cols_in), mask(keel::move(mask_in)) {}
+        : rows(rows_in), cols(cols_in), pages(1), mask(keel::move(mask_in)) {}
+    StrelMask(usize rows_in, usize cols_in, usize pages_in, Array<u8> mask_in) noexcept
+        : rows(rows_in), cols(cols_in), pages(pages_in), mask(keel::move(mask_in)) {}
 
     [[nodiscard]] MatRef<u8> view() const noexcept KEEL_LIFETIMEBOUND {
         return MatRef<u8>(mask.as_ref(), rows, cols);
+    }
+    [[nodiscard]] VolRef<u8> view_3d() const noexcept KEEL_LIFETIMEBOUND {
+        return VolRef<u8>(mask.as_ref(), rows, cols, pages);
     }
 };
 
@@ -915,9 +1077,13 @@ struct StrelMask {
 [[nodiscard]] Result<StrelMask> strel_disk(f64 radius, i32 n_periodic = 4,
                                            Allocator* alloc = nullptr);
 [[nodiscard]] Result<StrelMask> strel_line(f64 length, f64 theta_deg, Allocator* alloc = nullptr);
+[[nodiscard]] Result<StrelMask> strel_octagon(i32 radius, Allocator* alloc = nullptr);
+[[nodiscard]] Result<StrelMask> strel_sphere(i32 radius, Allocator* alloc = nullptr);
+[[nodiscard]] Result<StrelMask> strel_cube(i32 width, Allocator* alloc = nullptr);
+[[nodiscard]] Result<StrelMask> strel_cuboid(i32 rows, i32 cols, i32 pages, Allocator* alloc = nullptr);
 
 // Flat structuring element erosion/dilation on column-major u8 or f64 images,
-// plus bit-packed binary 0/non-zero masks.
+// plus bit-packed binary 0/non-zero masks (2D/3D, 'same'/'full', close with pad_val).
 [[nodiscard]] Error morph_erode(MatRef<u8> src, MatRef<u8> se, MutMatRef<u8> dst,
                                 Allocator* alloc = nullptr);
 [[nodiscard]] Error morph_dilate(MatRef<u8> src, MatRef<u8> se, MutMatRef<u8> dst,
@@ -928,21 +1094,51 @@ struct StrelMask {
                                        Allocator* alloc = nullptr);
 [[nodiscard]] Error morph_dilate_binary(MatRef<u8> src, MatRef<u8> se, MutMatRef<u8> dst,
                                         Allocator* alloc = nullptr);
+[[nodiscard]] Error morph_erode_nd(VolRef<u8> src, VolRef<u8> se, bool full_shape,
+                                   MutVolRef<u8> dst) noexcept;
+[[nodiscard]] Error morph_dilate_nd(VolRef<u8> src, VolRef<u8> se, bool full_shape,
+                                    MutVolRef<u8> dst) noexcept;
+[[nodiscard]] Error morph_erode_nd(VolRef<f64> src, VolRef<u8> se, bool full_shape,
+                                   MutVolRef<f64> dst) noexcept;
+[[nodiscard]] Error morph_dilate_nd(VolRef<f64> src, VolRef<u8> se, bool full_shape,
+                                    MutVolRef<f64> dst) noexcept;
+[[nodiscard]] Error morph_erode_binary_nd(VolRef<u8> src, VolRef<u8> se, bool full_shape,
+                                          MutVolRef<u8> dst) noexcept;
+[[nodiscard]] Error morph_dilate_binary_nd(VolRef<u8> src, VolRef<u8> se, bool full_shape,
+                                           MutVolRef<u8> dst) noexcept;
+[[nodiscard]] Error morph_close_nd(VolRef<f64> src, VolRef<u8> se, f64 pad_val,
+                                   MutVolRef<f64> dst, Allocator* alloc = nullptr);
+[[nodiscard]] Error morph_close_nd(VolRef<u8> src, VolRef<u8> se, u8 pad_val,
+                                   MutVolRef<u8> dst, Allocator* alloc = nullptr);
+[[nodiscard]] Error morph_close_binary_nd(VolRef<u8> src, VolRef<u8> se,
+                                          MutVolRef<u8> dst, Allocator* alloc = nullptr);
 
-// Morphological reconstruction by dilation (Vincent 1993 fast hybrid algorithm).
+// Morphological reconstruction by dilation (Vincent 1993 fast hybrid algorithm, 2D & 3D).
 [[nodiscard]] Error imreconstruct(MatRef<f64> marker, MatRef<f64> mask, i32 conn,
                                   MutMatRef<f64> out, Allocator* alloc = nullptr);
+[[nodiscard]] Error imreconstruct_3d(VolRef<f64> marker, VolRef<f64> mask, i32 conn,
+                                     MutVolRef<f64> out, Allocator* alloc = nullptr);
 
-// Fill interior holes in binary (0/1) or grayscale f64 2D images.
+// Fill interior holes or seed-connected background regions in binary (0/1) or grayscale f64 2D/3D images.
 [[nodiscard]] Error imfill_holes(MatRef<u8> bw, i32 conn, MutMatRef<u8> out,
                                  Allocator* alloc = nullptr);
 [[nodiscard]] Error imfill_holes(MatRef<f64> img, i32 conn, MutMatRef<f64> out,
                                  Allocator* alloc = nullptr);
+[[nodiscard]] Error imfill_holes_3d(VolRef<u8> bw, i32 conn, MutVolRef<u8> out,
+                                    Allocator* alloc = nullptr);
+[[nodiscard]] Error imfill_holes_3d(VolRef<f64> img, i32 conn, MutVolRef<f64> out,
+                                    Allocator* alloc = nullptr);
+[[nodiscard]] Error imfill_seeds(VolRef<u8> bw, ArrayRef<usize> seed_indices_0based, i32 conn,
+                                 MutVolRef<u8> out, Allocator* alloc = nullptr);
 
-// Regional maxima / minima (output 0/1 mask).
+// Regional maxima / minima (output 0/1 mask, 2D & 3D).
 [[nodiscard]] Error imregionalmax_2d(MatRef<f64> img, i32 conn, MutMatRef<u8> out,
                                      Allocator* alloc = nullptr);
 [[nodiscard]] Error imregionalmin_2d(MatRef<f64> img, i32 conn, MutMatRef<u8> out,
+                                     Allocator* alloc = nullptr);
+[[nodiscard]] Error imregionalmax_3d(VolRef<f64> img, i32 conn, MutVolRef<u8> out,
+                                     Allocator* alloc = nullptr);
+[[nodiscard]] Error imregionalmin_3d(VolRef<f64> img, i32 conn, MutVolRef<u8> out,
                                      Allocator* alloc = nullptr);
 
 // H-maxima / H-minima transforms.
@@ -955,11 +1151,19 @@ struct StrelMask {
 [[nodiscard]] Error imimposemin_2d(MatRef<f64> img, MatRef<u8> bw, bool is_float_class, i32 conn,
                                    MutMatRef<f64> out, Allocator* alloc = nullptr);
 
-// Clear or keep foreground components touching the 2D image border.
+// Clear or keep foreground/intensity structures touching selected border faces (bits: 1=top, 2=bottom, 4=left, 8=right, 16=front, 32=back).
 [[nodiscard]] Error imclearborder_binary(MatRef<u8> bw, i32 conn, MutMatRef<u8> out,
                                          Allocator* alloc = nullptr);
 [[nodiscard]] Error imkeepborder_binary(MatRef<u8> bw, i32 conn, MutMatRef<u8> out,
                                         Allocator* alloc = nullptr);
+[[nodiscard]] Error imclearborder_nd(VolRef<u8> bw, i32 conn, MutVolRef<u8> out,
+                                     Allocator* alloc = nullptr);
+[[nodiscard]] Error imclearborder_nd(VolRef<f64> img, i32 conn, f64 class_min, MutVolRef<f64> out,
+                                     Allocator* alloc = nullptr);
+[[nodiscard]] Error imkeepborder_nd(VolRef<u8> bw, i32 conn, u32 border_mask, MutVolRef<u8> out,
+                                    Allocator* alloc = nullptr);
+[[nodiscard]] Error imkeepborder_nd(VolRef<f64> img, i32 conn, u32 border_mask, f64 class_min,
+                                    MutVolRef<f64> out, Allocator* alloc = nullptr);
 
 // Pack / unpack binary 2D images into 32-bit column words (`packed_h = ceil(height / 32)`).
 [[nodiscard]] Error bwpack_2d(MatRef<u8> bw, MutMatRef<u32> out) noexcept;
@@ -1076,6 +1280,25 @@ struct ImfilterOptions {
                                        MutMatRef<f64> out) noexcept {
     return imfilter_2d(img, kernel, ImfilterOptions{}, out);
 }
+[[nodiscard]] Error imfilter_pages_2d(VolRef<f64> vol, MatRef<f64> kernel,
+                                      const ImfilterOptions& opts, MutVolRef<f64> out) noexcept;
+[[nodiscard]] Error imfilter_3d(VolRef<f64> vol, VolRef<f64> kernel, const ImfilterOptions& opts,
+                                MutVolRef<f64> out) noexcept;
+
+// Generalized 2D/3D separable Gaussian and box filters supporting arbitrary padding and normalization.
+[[nodiscard]] Error gaussian_filter_2d_ex(VolRef<f64> vol, f64 sig_r, f64 sig_c,
+                                          i32 fs_r, i32 fs_c, PadMode pad_mode, f64 pad_value,
+                                          MutVolRef<f64> out, Allocator* alloc = nullptr);
+[[nodiscard]] Error gaussian_filter_3d_ex(VolRef<f64> vol, f64 sig_r, f64 sig_c, f64 sig_p,
+                                          i32 fs_r, i32 fs_c, i32 fs_p, PadMode pad_mode,
+                                          f64 pad_value, MutVolRef<f64> out,
+                                          Allocator* alloc = nullptr);
+[[nodiscard]] Error box_filter_2d_ex(VolRef<f64> vol, i32 fh, i32 fw, PadMode pad_mode,
+                                     f64 pad_value, f64 norm_factor, MutVolRef<f64> out,
+                                     Allocator* alloc = nullptr);
+[[nodiscard]] Error box_filter_3d_ex(VolRef<f64> vol, i32 fh, i32 fw, i32 fp, PadMode pad_mode,
+                                     f64 pad_value, f64 norm_factor, MutVolRef<f64> out,
+                                     Allocator* alloc = nullptr);
 
 // 2D / 3D box filter on precomputed integral images `(h1 x w1 [x pages])` or `(h1 x w1 x d1)`.
 [[nodiscard]] Error integral_box_filter_2d(VolRef<f64> sat, i32 fh, i32 fw, f64 norm_factor,
@@ -1102,17 +1325,27 @@ struct ImfilterOptions {
                              Allocator* alloc = nullptr);
 [[nodiscard]] Error medfilt2(MatRef<f64> src, i32 rows, i32 cols, MutMatRef<f64> out,
                              Allocator* alloc = nullptr);
+[[nodiscard]] Error medfilt2_ex(MatRef<f64> src, i32 rows, i32 cols, PadMode pad_mode,
+                                f64 pad_value, MutMatRef<f64> out, Allocator* alloc = nullptr);
 
 // Unsharp masking (`I + amount * mask * (I - gauss(I, radius))`).
 [[nodiscard]] Error imsharpen_2d(MatRef<f64> img, f64 radius, f64 amount, f64 threshold,
                                  MutMatRef<f64> out, Allocator* alloc = nullptr);
 
-// Edge-preserving bilateral filter (replicate border).
+// Edge-preserving bilateral filter (replicate border, and generalized 2D / RGB forms).
 [[nodiscard]] Error imbilatfilt_2d(MatRef<f64> img, f64 degree_of_smoothing, f64 spatial_sigma,
                                    MutMatRef<f64> out, Allocator* alloc = nullptr);
+[[nodiscard]] Error imbilatfilt_2d_ex(MatRef<f64> img, f64 degree_of_smoothing, f64 spatial_sigma,
+                                      i32 nhood_size, PadMode pad_mode, f64 pad_value,
+                                      MutMatRef<f64> out, Allocator* alloc = nullptr);
+[[nodiscard]] Error imbilatfilt_rgb_ex(VolRef<f64> rgb, f64 degree_of_smoothing, f64 spatial_sigma,
+                                       i32 nhood_size, PadMode pad_mode, f64 pad_value,
+                                       MutVolRef<f64> out, Allocator* alloc = nullptr);
 
 // Local standard deviation, general 0-based order-statistic (`0 <= nth < domain_nnz`), local entropy, and local range filters.
 [[nodiscard]] Error stdfilt_2d(MatRef<f64> img, MatRef<u8> domain, MutMatRef<f64> out,
+                               Allocator* alloc = nullptr);
+[[nodiscard]] Error stdfilt_3d(VolRef<f64> vol, VolRef<u8> domain, MutVolRef<f64> out,
                                Allocator* alloc = nullptr);
 [[nodiscard]] Error ordfilt2_2d(MatRef<f64> img, i32 nth, MatRef<u8> domain,
                                 ArrayRef<f64> additive_offsets, PadMode boundary, f64 pad_value,
@@ -1120,6 +1353,8 @@ struct ImfilterOptions {
 [[nodiscard]] Error entropyfilt_2d(MatRef<u8> img, i32 nbins, MatRef<u8> domain,
                                    MutMatRef<f64> out, Allocator* alloc = nullptr);
 [[nodiscard]] Error rangefilt_2d(MatRef<f64> img, MatRef<u8> domain, MutMatRef<f64> out,
+                                 Allocator* alloc = nullptr);
+[[nodiscard]] Error rangefilt_3d(VolRef<f64> vol, VolRef<u8> domain, MutVolRef<f64> out,
                                  Allocator* alloc = nullptr);
 
 // Adaptive 2D Wiener filter (`noise_in` NaN => estimate as mean local variance; returns noise power).
@@ -1133,23 +1368,39 @@ struct ImfilterOptions {
                                  MutVolRef<f64> out, Allocator* alloc = nullptr);
 [[nodiscard]] Error medfilt3(VolRef<f64> vol, i32 m, i32 n, i32 p, MutVolRef<f64> out,
                              Allocator* alloc = nullptr);
+[[nodiscard]] Error medfilt3_ex(VolRef<f64> vol, i32 m, i32 n, i32 p, PadMode pad_mode,
+                                f64 pad_value, MutVolRef<f64> out, Allocator* alloc = nullptr);
 
 // 2D convolution Toeplitz matrix (`((m+h_rows-1)*(n+h_cols-1)) x (m*n)`).
 [[nodiscard]] Error convmtx2(MatRef<f64> h, usize m, usize n, MutMatRef<f64> out) noexcept;
+[[nodiscard]] Error convmtx2_triplets(MatRef<f64> h, usize m, usize n,
+                                      Array<i64>& out_rows, Array<i64>& out_cols,
+                                      Array<f64>& out_vals);
 
 // 2D frequency response (`out_h` is `m x n` col-major, `out_f1` length `m`, `out_f2` length `n`).
 [[nodiscard]] Error freqz2_2d(MatRef<f64> h, MutMatRef<c64> out_h, MutArrayRef<f64> out_f1,
                               MutArrayRef<f64> out_f2, Allocator* alloc = nullptr);
 
-// Perona-Malik 2D anisotropic diffusion.
+// Perona-Malik 2D and 3D anisotropic diffusion.
 [[nodiscard]] Error imdiffusefilt_2d(MatRef<f64> img, ArrayRef<f64> grad_thresh_per_iter,
                                      bool maximal_conn, bool exponential_cond, MutMatRef<f64> out,
                                      Allocator* alloc = nullptr);
+[[nodiscard]] Error imdiffusefilt_3d(VolRef<f64> vol, ArrayRef<f64> grad_thresh_per_iter,
+                                     bool maximal_conn, bool exponential_cond, MutVolRef<f64> out,
+                                     Allocator* alloc = nullptr);
 
-// Single-filter 2D Gabor magnitude and phase (FFT domain).
+// 2D Gabor spatial kernel and FFT-domain filtering (single and bank).
+[[nodiscard]] usize gabor_kernel_size(f64 wavelength, f64 sfb, f64 aspect) noexcept;
+[[nodiscard]] Error gabor_spatial_kernel(f64 wavelength, f64 orientation_deg, f64 sfb, f64 aspect,
+                                         MutMatRef<c64> out) noexcept;
 [[nodiscard]] Error imgaborfilt_2d(MatRef<f64> img, f64 wavelength, f64 orientation_deg, f64 sfb,
                                    f64 aspect, MutMatRef<f64> out_mag, MutMatRef<f64> out_phase,
                                    Allocator* alloc = nullptr);
+[[nodiscard]] Error imgaborfilt_bank_2d(MatRef<f64> img, ArrayRef<f64> wavelengths,
+                                        ArrayRef<f64> orientations, ArrayRef<f64> sfbs,
+                                        ArrayRef<f64> aspects, MutVolRef<f64> out_mag,
+                                        MutVolRef<f64> out_phase = {},
+                                        Allocator* alloc = nullptr);
 
 // Immerkaer (1996) noise standard deviation estimate & Non-Local Means 2D denoising (returns est_dos).
 [[nodiscard]] f64 immerkaer_dos_2d(MatRef<f64> img) noexcept;
@@ -1172,8 +1423,9 @@ enum class PhantomModel : u8 {
 [[nodiscard]] Error dct_2d(MatRef<f64> in, MutMatRef<f64> out, Allocator* alloc = nullptr);
 [[nodiscard]] Error idct_2d(MatRef<f64> in, MutMatRef<f64> out, Allocator* alloc = nullptr);
 
-// 2D and 3D integral images (zero-bordered `(h+1) x (w+1) [x (d+1)]` col-major).
+// 2D and 3D integral images (zero-bordered `(h+1) x (w+1) [x (d+1)]` col-major, and rotated `(h+1) x (w+2)`).
 [[nodiscard]] Error integral_image_2d(MatRef<f64> in, MutMatRef<f64> out_sat) noexcept;
+[[nodiscard]] Error integral_image_2d_rotated(MatRef<f64> in, MutMatRef<f64> out_rsat) noexcept;
 [[nodiscard]] Error integral_image_3d(VolRef<f64> in, MutVolRef<f64> out_sat) noexcept;
 
 // Standard 10 x 6 Shepp-Logan ellipse table and `n x n` phantom rasterizer.
@@ -1217,6 +1469,7 @@ enum class RegionPropFlags : u32 {
     Basic = 0u,
     Ellipse = 1u << 0,
     Perimeter = 1u << 1,
+    Topology = 1u << 2,
 };
 
 [[nodiscard]] constexpr RegionPropFlags operator|(RegionPropFlags a, RegionPropFlags b) noexcept {
@@ -1244,6 +1497,8 @@ struct RegionProps2D {
     f64 equiv_diameter = 0.0;
     f64 extent = 0.0;
     f64 perimeter = 0.0;
+    i64 filled_area = 0;
+    f64 euler_number = 0.0;
 };
 
 enum class RegionAttr : u8 {
@@ -1296,9 +1551,13 @@ struct BwColumnRunsResult {
 [[nodiscard]] Result<BwColumnRunsResult> bw_column_runs_2d(
     MatRef<u8> bw, i32 conn = 8, Allocator* alloc = nullptr);
 
-// Binary perimeter, area opening, area filter, seed-based component selection, Euler number.
+// Binary perimeter, area (Pratt), area opening, area filter, seed-based component selection, Euler number.
 [[nodiscard]] Error bwperim_2d(MatRef<u8> bw, i32 conn, MutMatRef<u8> out) noexcept;
+[[nodiscard]] Error bwperim_3d(VolRef<u8> bw, i32 conn, MutVolRef<u8> out) noexcept;
+[[nodiscard]] Result<f64> bwarea_2d(MatRef<u8> bw) noexcept;
 [[nodiscard]] Error bwareaopen_2d(MatRef<u8> bw, i32 min_area, i32 conn, MutMatRef<u8> out,
+                                  Allocator* alloc = nullptr);
+[[nodiscard]] Error bwareaopen_3d(VolRef<u8> bw, i32 min_area, i32 conn, MutVolRef<u8> out,
                                   Allocator* alloc = nullptr);
 [[nodiscard]] Error bwareafilt_2d(MatRef<u8> bw, f64 lo, f64 hi, usize n_keep, bool keep_largest,
                                   i32 conn, MutMatRef<u8> out, Allocator* alloc = nullptr);
@@ -1306,9 +1565,13 @@ struct BwColumnRunsResult {
                                 i32 conn, MutMatRef<u8> out, Allocator* alloc = nullptr);
 [[nodiscard]] Result<f64> bweuler_2d(MatRef<u8> bw, i32 conn) noexcept;
 
-// Exact O(HW) Euclidean distance transform (Felzenszwalb-Huttenlocher 2004).
+// Exact O(N) Euclidean distance transform (Felzenszwalb-Huttenlocher 2004, 2D & 3D).
 [[nodiscard]] Error bwdist_euclidean_2d(MatRef<u8> bw, MutMatRef<f64> out_dist,
                                         Allocator* alloc = nullptr);
+[[nodiscard]] Error bwdist_euclidean_3d(VolRef<u8> bw, MutVolRef<f64> out_dist,
+                                        Allocator* alloc = nullptr);
+[[nodiscard]] Error bwdist_idx_3d(VolRef<u8> bw, MutVolRef<u32> out_idx,
+                                  Allocator* alloc = nullptr);
 
 struct BoundariesResult {
     i32 num_labels = 0;
@@ -1328,6 +1591,24 @@ struct BoundariesResult {
 [[nodiscard]] Result<BoundariesResult> bwboundaries_2d(MatRef<u8> bw, i32 conn,
                                                        MutMatRef<i32> out_labels,
                                                        Allocator* alloc = nullptr);
+
+struct BoundariesHolesResult {
+    i32 num_objects = 0;
+    i32 num_holes = 0;
+    Array<BoundaryPoint> points;
+    Array<usize> offsets;
+    Array<f64> adj_children_1based;
+    Array<f64> adj_parents_1based;
+
+    BoundariesHolesResult() noexcept = default;
+    explicit BoundariesHolesResult(Allocator* alloc) noexcept
+        : points(alloc), offsets(alloc), adj_children_1based(alloc), adj_parents_1based(alloc) {}
+};
+
+// Moore-Neighbor outer + hole boundary tracing and parent-child adjacency list.
+[[nodiscard]] Result<BoundariesHolesResult> bwboundaries_holes_2d(
+    MatRef<u8> bw, i32 conn, bool include_holes, MutMatRef<i32> out_labels,
+    Allocator* alloc = nullptr);
 
 // Vossepoel-Smeulders boundary perimeter for a single labeled region.
 [[nodiscard]] Result<f64> region_perimeter_2d(MatRef<i32> labels, i32 label, i32 start_row,
@@ -1397,6 +1678,13 @@ enum class EdgeMethod : u8 {
     Log,
     ZeroCross,
     Canny,
+    ApproxCanny,
+};
+
+enum class EdgeDirection : u8 {
+    Both = 0,
+    Horizontal,
+    Vertical,
 };
 
 enum class CornerMethod : u8 {
@@ -1460,11 +1748,27 @@ struct FindCirclesOptions {
 // 2D and 3D image directional gradients (`height x width [x depth]` col-major).
 [[nodiscard]] Error imgradientxy_2d(MatRef<f64> img, GradientMethod method, MutMatRef<f64> out_gx,
                                     MutMatRef<f64> out_gy) noexcept;
+[[nodiscard]] Error imgradient_roberts_2d(MatRef<f64> img, MutMatRef<f64> out_mag,
+                                          MutMatRef<f64> out_dir = {}) noexcept;
 [[nodiscard]] Error imgradientxyz_3d(VolRef<f64> vol, GradientMethod method,
                                      MutVolRef<f64> out_gx, MutVolRef<f64> out_gy,
                                      MutVolRef<f64> out_gz) noexcept;
 
 // 2D edge detection (`thresh` NaN => automatic threshold).
+struct EdgeOptions {
+    EdgeMethod method = EdgeMethod::Sobel;
+    f64 thresh_lo = Limits<f64>::quiet_nan();
+    f64 thresh_hi = Limits<f64>::quiet_nan();
+    bool thresh_specified = false;
+    f64 sigma = Limits<f64>::quiet_nan();
+    EdgeDirection direction = EdgeDirection::Both;
+    bool thinning = true;
+};
+
+[[nodiscard]] Error edge_2d_ex(MatRef<f64> img, const EdgeOptions& opts, MutMatRef<u8> out,
+                               f64& out_thresh_lo, f64& out_thresh_hi,
+                               MutMatRef<f64> out_gv = {}, MutMatRef<f64> out_gh = {},
+                               Allocator* alloc = nullptr);
 [[nodiscard]] Error edge_2d(MatRef<f64> img, EdgeMethod method, f64 thresh, MutMatRef<u8> out,
                             Allocator* alloc = nullptr);
 [[nodiscard]] Error edge_2d(MatRef<u8> img, EdgeMethod method, f64 thresh, MutMatRef<u8> out,
@@ -1509,9 +1813,13 @@ enum class GeodesicMetric : u8 {
     QuasiEuclidean,
 };
 
-// Binary mask similarity metrics.
+// Binary and multi-label mask similarity metrics.
 [[nodiscard]] Result<f64> dice_coeff(ArrayRef<u8> a, ArrayRef<u8> b) noexcept;
 [[nodiscard]] Result<f64> jaccard_index(ArrayRef<u8> a, ArrayRef<u8> b) noexcept;
+[[nodiscard]] Result<Array<f64>> dice_multilabel(ArrayRef<f64> a, ArrayRef<f64> b,
+                                                 Allocator* alloc = nullptr);
+[[nodiscard]] Result<Array<f64>> jaccard_multilabel(ArrayRef<f64> a, ArrayRef<f64> b,
+                                                    Allocator* alloc = nullptr);
 
 // Region boundary mask from a 2D label matrix.
 [[nodiscard]] Error boundarymask_2d(MatRef<i32> labels, i32 conn, MutMatRef<u8> out) noexcept;
@@ -1526,6 +1834,9 @@ enum class GeodesicMetric : u8 {
 [[nodiscard]] Error gradientweight_2d(MatRef<f64> img, f64 sigma_x, f64 sigma_y, f64 rolloff_factor,
                                       f64 weight_cutoff, MutMatRef<f64> out_weights,
                                       Allocator* alloc = nullptr);
+[[nodiscard]] Error gradientweight_3d(VolRef<f64> img, f64 sigma_x, f64 sigma_y, f64 sigma_z,
+                                      f64 rolloff_factor, f64 weight_cutoff,
+                                      MutVolRef<f64> out_weights, Allocator* alloc = nullptr);
 
 // Harmonic (Laplacian) region inpainting solved by conjugate gradient.
 [[nodiscard]] Error regionfill_2d(MatRef<f64> img, MatRef<u8> mask, MutMatRef<f64> out,
@@ -1568,6 +1879,15 @@ struct MultiSsimScaleMap2D {
     explicit MultiSsimScaleMap2D(Allocator* alloc) noexcept : data(alloc) {}
 };
 
+struct MultiSsimScaleMap2DF32 {
+    usize height = 0;
+    usize width = 0;
+    Array<f32> data;
+
+    MultiSsimScaleMap2DF32() noexcept = default;
+    explicit MultiSsimScaleMap2DF32(Allocator* alloc) noexcept : data(alloc) {}
+};
+
 struct MultiSsimScaleMap3D {
     usize height = 0;
     usize width = 0;
@@ -1582,6 +1902,12 @@ struct MultiSsimScaleMap3D {
                                        ArrayRef<f64> scale_weights, f64 sigma, f64 dynamic_range,
                                        Array<MultiSsimScaleMap2D>* out_maps = nullptr,
                                        Allocator* alloc = nullptr);
+
+[[nodiscard]] Result<f32> multissim_2d_f32(MatRef<f32> a, MatRef<f32> b, i32 num_scales,
+                                           ArrayRef<f64> scale_weights, f64 sigma,
+                                           f64 dynamic_range,
+                                           Array<MultiSsimScaleMap2DF32>* out_maps = nullptr,
+                                           Allocator* alloc = nullptr);
 
 [[nodiscard]] Result<f64> multissim_3d(VolRef<f64> a, VolRef<f64> b, i32 num_scales,
                                        ArrayRef<f64> scale_weights, f64 sigma, f64 dynamic_range,
@@ -1741,6 +2067,10 @@ void imapplymatrix_real(MatRef<f64> m, ArrayRef<f64> x_planar, usize plane,
                         MutArrayRef<f64> out_planar) noexcept;
 void imapplymatrix_complex(MatRef<c64> m, ArrayRef<c64> x_planar, usize plane,
                            MutArrayRef<c64> out_planar) noexcept;
+void imapplymatrix_add_bias(MutArrayRef<f64> out_planar, usize mrows, usize plane,
+                            ArrayRef<f64> bias) noexcept;
+void imapplymatrix_add_bias_complex(MutArrayRef<c64> out_planar, usize mrows, usize plane,
+                                    ArrayRef<c64> bias) noexcept;
 
 void to_unit_f32(ArrayRef<f64> in, f64 scale, f64 offset, bool clamp_01,
                  MutArrayRef<f32> out) noexcept;
@@ -1892,6 +2222,8 @@ void ga_interleaved_to_rgba_planar_u16(ArrayRef<u16> src, usize H, usize W,
                                        MutArrayRef<u16> dst) noexcept;
 void palette_interleaved_to_colmajor(ArrayRef<u16> pal_rgb, usize K, f64 scale,
                                      MutArrayRef<f64> out_k_by_3) noexcept;
+void colmajor_palette_to_interleaved_u16(ArrayRef<f64> cmap_colmajor, usize K, f64 scale,
+                                         MutArrayRef<u16> out_pal_rgb) noexcept;
 void planar_f64_to_interleaved_u8_clamp(ArrayRef<f64> src_planar, usize H, usize W, usize C,
                                         MutArrayRef<u8> dst_interleaved) noexcept;
 
@@ -2081,6 +2413,17 @@ void imnoise_speckle_unit(ArrayRef<f64> unit_in, ArrayRef<f64> normal_noise,
                           MutArrayRef<f64> unit_out) noexcept;
 void imnoise_localvar_unit(ArrayRef<f64> unit_in, ArrayRef<f64> local_var,
                            ArrayRef<f64> std_normal, MutArrayRef<f64> unit_out) noexcept;
+void imnoise_localvar_interp_unit(ArrayRef<f64> unit_in, ArrayRef<f64> map_intensity,
+                                  ArrayRef<f64> map_var, ArrayRef<f64> std_normal,
+                                  MutArrayRef<f64> unit_out) noexcept;
+struct RadonOutputInfo {
+    usize num_bins = 0;
+    i32 r_first = 0;
+};
+[[nodiscard]] RadonOutputInfo radon_output_info(usize rows, usize cols,
+                                                usize requested_n = 0u) noexcept;
+[[nodiscard]] Error radon_2d(MatRef<f64> img, ArrayRef<f64> theta_deg, usize requested_n,
+                             MutMatRef<f64> out_r, MutArrayRef<f64> out_xp) noexcept;
 void gaussian_filter_pages(VolRef<f64> src, f64 sigma, i32 ksize, bool zero_pad,
                            MutVolRef<f64> dst, Allocator* alloc = nullptr);
 void select_by_mask_c64(ArrayRef<c64> base, ArrayRef<c64> masked, ArrayRef<u8> mask,
@@ -2092,11 +2435,6 @@ void select_by_mask_f64(ArrayRef<f64> base, ArrayRef<f64> masked, ArrayRef<u8> m
 // ============================================================================
 // Batch 5 Helpers (3D rotation, chamfer/indexed distance transform, seg/filter)
 // ============================================================================
-struct ImageDims3D {
-    usize height = 0;
-    usize width = 0;
-    usize depth = 0;
-};
 
 enum class ChamferMetric : u8 {
     Cityblock = 0,
@@ -2149,5 +2487,18 @@ enum class DistanceMetric : u8 {
 
 [[nodiscard]] Error extract_2d_window_f64(MatRef<f64> src, usize top_row, usize left_col,
                                           MutMatRef<f64> dst) noexcept;
+
+void indexed_u8_to_float(ArrayRef<u8> in, MutArrayRef<f64> out) noexcept;
+void indexed_u16_to_float(ArrayRef<u16> in, MutArrayRef<f64> out) noexcept;
+[[nodiscard]] Error indexed_float_to_u8(ArrayRef<f64> in, MutArrayRef<u8> out) noexcept;
+[[nodiscard]] Error indexed_float_to_u16(ArrayRef<f64> in, MutArrayRef<u16> out) noexcept;
+[[nodiscard]] Error indexed_u16_to_u8(ArrayRef<u16> in, MutArrayRef<u8> out) noexcept;
+void indexed_u8_to_u16(ArrayRef<u8> in, MutArrayRef<u16> out) noexcept;
+
+[[nodiscard]] Error crop_or_pad_2d_f64(MatRef<f64> src, MutMatRef<f64> dst) noexcept;
+void count_labels_1based(ArrayRef<i32> labels, usize num_labels, MutArrayRef<usize> counts) noexcept;
+void scatter_labels_linear_1based(ArrayRef<i32> labels, usize num_labels,
+                                  MutArrayRef<f64*> out_ptrs) noexcept;
+[[nodiscard]] bool is_constant_f64(ArrayRef<f64> data) noexcept;
 
 } // namespace stem::image

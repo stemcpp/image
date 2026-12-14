@@ -632,8 +632,10 @@ void labeloverlay_blend_u8(ArrayRef<f64> a_unit, usize plane, bool a_is_rgb,
         for (usize ch = 0u; ch < 3u; ++ch) {
             const f64 apx = a_unit[(a_is_rgb ? (ch * plane) : usize{0u}) + p];
             const f64 cpx = cmap_n_by_3[ch * n_cmap + cmap_row];
-            const f64 blended = (1.0 - a) * apx + a * cpx;
-            out_rgb_3n[ch * plane + p] = saturate_unit_to_u8(blended);
+            f64 w = keel::round((1.0 - a) * (apx * 255.0) + a * (cpx * 255.0));
+            if (w < 0.0) w = 0.0;
+            if (w > 255.0) w = 255.0;
+            out_rgb_3n[ch * plane + p] = as<u8>(w);
         }
     }
 }
@@ -721,6 +723,38 @@ void imnoise_localvar_unit(ArrayRef<f64> unit_in, ArrayRef<f64> local_var,
     }
 }
 
+void imnoise_localvar_interp_unit(ArrayRef<f64> unit_in, ArrayRef<f64> map_intensity,
+                                  ArrayRef<f64> map_var, ArrayRef<f64> std_normal,
+                                  MutArrayRef<f64> unit_out) noexcept {
+    const usize n = keel::min(unit_out.size(), keel::min(unit_in.size(), std_normal.size()));
+    const usize m = keel::min(map_intensity.size(), map_var.size());
+    if (m == 0u) return;
+    for (usize i = 0u; i < n; ++i) {
+        const f64 x = unit_in[i];
+        f64 v = map_var[0];
+        if (m > 1u) {
+            if (x <= map_intensity[0]) {
+                v = map_var[0];
+            } else if (x >= map_intensity[m - 1u]) {
+                v = map_var[m - 1u];
+            } else {
+                for (usize j = 0u; j + 1u < m; ++j) {
+                    const f64 x0 = map_intensity[j];
+                    const f64 x1 = map_intensity[j + 1u];
+                    if (x >= x0 && x <= x1) {
+                        const f64 dx = x1 - x0;
+                        const f64 t = (dx > 0.0) ? ((x - x0) / dx) : 0.0;
+                        v = map_var[j] + t * (map_var[j + 1u] - map_var[j]);
+                        break;
+                    }
+                }
+            }
+        }
+        v = keel::max(v, 0.0);
+        unit_out[i] = keel::clamp(x + std_normal[i] * keel::sqrt(v), 0.0, 1.0);
+    }
+}
+
 void gaussian_filter_pages(VolRef<f64> src, f64 sigma, i32 ksize, bool zero_pad,
                            MutVolRef<f64> dst, Allocator* alloc) {
     const usize H = src.extent(0);
@@ -759,6 +793,51 @@ bool all_positive_finite_f64(ArrayRef<f64> vals) noexcept {
     for (usize i = 0u; i < vals.size(); ++i) {
         const f64 v = vals[i];
         if (!(v > 0.0) || !keel::is_finite(v)) return false;
+    }
+    return true;
+}
+
+Error crop_or_pad_2d_f64(MatRef<f64> src, MutMatRef<f64> dst) noexcept {
+    const usize H = src.rows(), W = src.cols();
+    const usize dH = dst.rows(), dW = dst.cols();
+    keel::fill(MutArrayRef<f64>(dst.data(), dH * dW), 0.0);
+    const usize copyH = keel::min(H, dH);
+    const usize copyW = keel::min(W, dW);
+    for (usize c = 0u; c < copyW; ++c) {
+        keel::copy_n(src.data() + c * H, copyH, dst.data() + c * dH);
+    }
+    return Error::ok();
+}
+
+void count_labels_1based(ArrayRef<i32> labels, usize num_labels, MutArrayRef<usize> counts) noexcept {
+    keel::fill(counts, usize{0u});
+    for (usize i = 0u; i < labels.size(); ++i) {
+        const i32 l = labels[i];
+        if (l >= 1 && as<usize>(l) <= num_labels) {
+            counts[as<usize>(l) - 1u] += 1u;
+        }
+    }
+}
+
+void scatter_labels_linear_1based(ArrayRef<i32> labels, usize num_labels,
+                                  MutArrayRef<f64*> out_ptrs) noexcept {
+    for (usize i = 0u; i < labels.size(); ++i) {
+        const i32 l = labels[i];
+        if (l >= 1 && as<usize>(l) <= num_labels) {
+            const usize idx = as<usize>(l) - 1u;
+            if (out_ptrs[idx]) {
+                *(out_ptrs[idx])++ = as<f64>(i + 1u);
+            }
+        }
+    }
+}
+
+bool is_constant_f64(ArrayRef<f64> data) noexcept {
+    if (data.empty()) return true;
+    const f64 first = data[0];
+    if (!keel::is_finite(first)) return false;
+    for (usize i = 1u; i < data.size(); ++i) {
+        if (data[i] != first) return false;
     }
     return true;
 }

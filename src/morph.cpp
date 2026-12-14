@@ -839,27 +839,117 @@ Result<StrelMask> strel_line(f64 length, f64 theta_deg, Allocator* alloc) {
         length = 1.0;
     }
     const f64 th = theta_deg * keel::kPi / 180.0;
-    const f64 cx = (length - 1.0) * 0.5 * keel::cos(th);
-    const f64 cy = (length - 1.0) * 0.5 * keel::sin(th);
-    const i32 w = max(1, as<i32>(keel::ceil(2.0 * keel::abs(cx) + 1.0)));
-    const i32 h = max(1, as<i32>(keel::ceil(2.0 * keel::abs(cy) + 1.0)));
+    const i32 x = as<i32>(keel::round((length - 1.0) * 0.5 * keel::cos(th)));
+    const i32 y = -as<i32>(keel::round((length - 1.0) * 0.5 * keel::sin(th)));
+    const i32 ax = abs(x);
+    const i32 ay = abs(y);
+    const i32 h = 2 * ay + 1;
+    const i32 w = 2 * ax + 1;
     const usize hu = as<usize>(h);
     const usize wu = as<usize>(w);
     StrelMask out;
     out.rows = hu;
     out.cols = wu;
+    out.pages = 1;
     out.mask = Array<u8>(hu * wu, u8{0}, alloc);
-    const f64 r0 = as<f64>(h - 1) * 0.5;
-    const f64 c0 = as<f64>(w - 1) * 0.5;
-    const i32 nstep = max(1, as<i32>(keel::ceil(length)));
-    for (i32 k = 0; k < nstep; ++k) {
-        const f64 t = (nstep > 1) ? (as<f64>(k) / as<f64>(nstep - 1) - 0.5) * (length - 1.0) : 0.0;
-        const i32 rr = as<i32>(keel::round(r0 + t * keel::sin(th)));
-        const i32 cc = as<i32>(keel::round(c0 + t * keel::cos(th)));
-        if (rr >= 0 && rr < h && cc >= 0 && cc < w) {
-            out.mask[as<usize>(cc) * hu + as<usize>(rr)] = 1;
+
+    i32 r = ay - y;
+    i32 c = ax - x;
+    const i32 r1 = ay + y;
+    const i32 c1 = ax + x;
+    const i32 dr = abs(r1 - r);
+    const i32 dc = abs(c1 - c);
+    const i32 sr = (r < r1) ? 1 : -1;
+    const i32 sc = (c < c1) ? 1 : -1;
+    i32 err = dc - dr;
+    for (;;) {
+        if (r >= 0 && r < h && c >= 0 && c < w) {
+            out.mask[as<usize>(c) * hu + as<usize>(r)] = 1;
+        }
+        if (r == r1 && c == c1) break;
+        const i32 e2 = 2 * err;
+        if (e2 > -dr) {
+            err -= dr;
+            c += sc;
+        }
+        if (e2 < dc) {
+            err += dc;
+            r += sr;
         }
     }
+    return out;
+}
+
+Result<StrelMask> strel_octagon(i32 radius, Allocator* alloc) {
+    if (radius < 0 || (radius % 3) != 0 || radius > 10000) {
+        return ErrorCode::InvalidArgument;
+    }
+    const i32 n = 2 * radius + 1;
+    const usize nu = as<usize>(n);
+    const i32 diag_limit = radius + radius / 3;
+    StrelMask out;
+    out.rows = nu;
+    out.cols = nu;
+    out.pages = 1;
+    out.mask = Array<u8>(nu * nu, u8{0}, alloc);
+    for (i32 c = 0; c < n; ++c) {
+        const i32 dc = abs(c - radius);
+        for (i32 r = 0; r < n; ++r) {
+            const i32 dr = abs(r - radius);
+            if (dr + dc <= diag_limit) {
+                out.mask[as<usize>(c) * nu + as<usize>(r)] = 1;
+            }
+        }
+    }
+    return out;
+}
+
+Result<StrelMask> strel_sphere(i32 radius, Allocator* alloc) {
+    if (radius < 0 || radius > 1000) {
+        return ErrorCode::InvalidArgument;
+    }
+    const i32 n = 2 * radius + 1;
+    const usize nu = as<usize>(n);
+    const i64 r2 = as<i64>(radius) * as<i64>(radius);
+    StrelMask out;
+    out.rows = nu;
+    out.cols = nu;
+    out.pages = nu;
+    out.mask = Array<u8>(nu * nu * nu, u8{0}, alloc);
+    for (i32 p = 0; p < n; ++p) {
+        const i64 dp = as<i64>(p - radius);
+        for (i32 c = 0; c < n; ++c) {
+            const i64 dc = as<i64>(c - radius);
+            for (i32 r = 0; r < n; ++r) {
+                const i64 dr = as<i64>(r - radius);
+                if (dr * dr + dc * dc + dp * dp <= r2) {
+                    out.mask[(as<usize>(p) * nu + as<usize>(c)) * nu + as<usize>(r)] = 1;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+Result<StrelMask> strel_cube(i32 width, Allocator* alloc) {
+    return strel_cuboid(width, width, width, alloc);
+}
+
+Result<StrelMask> strel_cuboid(i32 rows, i32 cols, i32 pages, Allocator* alloc) {
+    if (rows < 0 || cols < 0 || pages < 0) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (rows < 1) rows = 1;
+    if (cols < 1) cols = 1;
+    if (pages < 1) pages = 1;
+    const usize ru = as<usize>(rows);
+    const usize cu = as<usize>(cols);
+    const usize pu = as<usize>(pages);
+    StrelMask out;
+    out.rows = ru;
+    out.cols = cu;
+    out.pages = pu;
+    out.mask = Array<u8>(ru * cu * pu, u8{1}, alloc);
     return out;
 }
 
@@ -1887,6 +1977,723 @@ Result<Array<BoundaryPoint>> bwtraceboundary_2d(MatRef<u8> bw, i64 start_row, i6
         }
     }
     return out_points;
+}
+
+namespace {
+
+template <bool IsErode, bool IsBinary, typename T>
+Error morph_nd_impl(VolRef<T> src, VolRef<u8> se, bool full_shape, MutVolRef<T> dst) noexcept {
+    const usize H = src.extent(0);
+    const usize W = src.extent(1);
+    const usize D = src.extent(2);
+    const usize sh = se.extent(0);
+    const usize sw = se.extent(1);
+    const usize sd = se.extent(2);
+    if (H == 0 || W == 0 || D == 0 || sh == 0 || sw == 0 || sd == 0) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    const usize outH = full_shape ? (H + sh - 1) : H;
+    const usize outW = full_shape ? (W + sw - 1) : W;
+    const usize outD = full_shape ? (D + sd - 1) : max(D, sd);
+    if (dst.extent(0) != outH || dst.extent(1) != outW || dst.extent(2) != outD) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+
+    const i32 h = as<i32>(H);
+    const i32 w = as<i32>(W);
+    const i32 d = as<i32>(D);
+    const i32 shi = as<i32>(sh);
+    const i32 swi = as<i32>(sw);
+    const i32 sdi = as<i32>(sd);
+    const i32 off_r = full_shape ? (shi - 1) : (shi / 2);
+    const i32 off_c = full_shape ? (swi - 1) : (swi / 2);
+    const i32 off_p = full_shape ? (sdi - 1) : (sdi / 2);
+
+    const T* sp = src.data();
+    const u8* sep = se.data();
+    T* dp = dst.data();
+    const usize outHW = outH * outW;
+    const usize inHW = H * W;
+    const usize seHW = sh * sw;
+
+    auto uncovered_val = [&]() noexcept -> T {
+        if constexpr (IsSame<T, f64>) {
+            return full_shape ? (IsErode ? Limits<f64>::infinity() : -Limits<f64>::infinity()) : 0.0;
+        } else if constexpr (IsBinary) {
+            return full_shape ? (IsErode ? u8{1} : u8{0}) : u8{0};
+        } else {
+            return full_shape ? (IsErode ? u8{255} : u8{0}) : u8{0};
+        }
+    };
+
+    for (usize op = 0; op < outD; ++op) {
+        for (usize oc = 0; oc < outW; ++oc) {
+            for (usize orow = 0; orow < outH; ++orow) {
+                T best = T{0};
+                bool covered = false;
+                bool any_nan = false;
+                for (i32 kp = 0; kp < sdi; ++kp) {
+                    const i32 p_in = as<i32>(op) + kp - off_p;
+                    if (p_in < 0 || p_in >= d) continue;
+                    for (i32 kj = 0; kj < swi; ++kj) {
+                        const i32 c_in = as<i32>(oc) + kj - off_c;
+                        if (c_in < 0 || c_in >= w) continue;
+                        for (i32 ki = 0; ki < shi; ++ki) {
+                            const usize sidx = (as<usize>(kp) * seHW) + as<usize>(kj) * sh + as<usize>(ki);
+                            if (sep[sidx] == u8{0}) continue;
+                            const i32 r_in = as<i32>(orow) + ki - off_r;
+                            if (r_in < 0 || r_in >= h) continue;
+                            const usize iidx = as<usize>(p_in) * inHW + as<usize>(c_in) * H + as<usize>(r_in);
+                            T v = sp[iidx];
+                            if constexpr (IsBinary) {
+                                v = (v != u8{0}) ? u8{1} : u8{0};
+                            } else if constexpr (IsSame<T, f64>) {
+                                if (is_nan(v)) {
+                                    any_nan = true;
+                                    continue;
+                                }
+                            }
+                            if (!covered) {
+                                best = v;
+                                covered = true;
+                            } else if constexpr (IsErode) {
+                                if (v < best) best = v;
+                            } else {
+                                if (v > best) best = v;
+                            }
+                        }
+                    }
+                }
+                T outv = covered ? best : uncovered_val();
+                if constexpr (IsSame<T, f64>) {
+                    if (!covered && any_nan) outv = Limits<f64>::quiet_nan();
+                }
+                dp[op * outHW + oc * outH + orow] = outv;
+            }
+        }
+    }
+    return Error::ok();
+}
+
+struct Off3D {
+    i32 dr;
+    i32 dc;
+    i32 dp;
+};
+
+i32 build_conn3d_offsets(i32 conn, Off3D* out_off) noexcept {
+    const i32 max_dist = (conn == 6) ? 1 : ((conn == 18) ? 2 : 3);
+    i32 cnt = 0;
+    for (i32 dp = -1; dp <= 1; ++dp) {
+        for (i32 dc = -1; dc <= 1; ++dc) {
+            for (i32 dr = -1; dr <= 1; ++dr) {
+                if (dr == 0 && dc == 0 && dp == 0) continue;
+                if (abs(dr) + abs(dc) + abs(dp) <= max_dist) {
+                    out_off[cnt++] = Off3D{dr, dc, dp};
+                }
+            }
+        }
+    }
+    return cnt;
+}
+
+i32 build_conn2d_offsets(i32 conn, Off3D* out_off) noexcept {
+    const i32 max_dist = (conn == 4) ? 1 : 2;
+    i32 cnt = 0;
+    for (i32 dc = -1; dc <= 1; ++dc) {
+        for (i32 dr = -1; dr <= 1; ++dr) {
+            if (dr == 0 && dc == 0) continue;
+            if (abs(dr) + abs(dc) <= max_dist) {
+                out_off[cnt++] = Off3D{dr, dc, 0};
+            }
+        }
+    }
+    return cnt;
+}
+
+bool on_selected_border(usize r, usize c, usize p, usize H, usize W, usize D, u32 bmask) noexcept {
+    if ((bmask & 1u) != 0u && r == 0) return true;
+    if ((bmask & 2u) != 0u && r + 1 == H) return true;
+    if ((bmask & 4u) != 0u && c == 0) return true;
+    if ((bmask & 8u) != 0u && c + 1 == W) return true;
+    if (D > 1) {
+        if ((bmask & 16u) != 0u && p == 0) return true;
+        if ((bmask & 32u) != 0u && p + 1 == D) return true;
+    }
+    return false;
+}
+
+} // namespace
+
+Error morph_erode_nd(VolRef<u8> src, VolRef<u8> se, bool full_shape, MutVolRef<u8> dst) noexcept {
+    return morph_nd_impl<true, false>(src, se, full_shape, dst);
+}
+
+Error morph_dilate_nd(VolRef<u8> src, VolRef<u8> se, bool full_shape, MutVolRef<u8> dst) noexcept {
+    return morph_nd_impl<false, false>(src, se, full_shape, dst);
+}
+
+Error morph_erode_nd(VolRef<f64> src, VolRef<u8> se, bool full_shape, MutVolRef<f64> dst) noexcept {
+    return morph_nd_impl<true, false>(src, se, full_shape, dst);
+}
+
+Error morph_dilate_nd(VolRef<f64> src, VolRef<u8> se, bool full_shape, MutVolRef<f64> dst) noexcept {
+    return morph_nd_impl<false, false>(src, se, full_shape, dst);
+}
+
+Error morph_erode_binary_nd(VolRef<u8> src, VolRef<u8> se, bool full_shape, MutVolRef<u8> dst) noexcept {
+    return morph_nd_impl<true, true>(src, se, full_shape, dst);
+}
+
+Error morph_dilate_binary_nd(VolRef<u8> src, VolRef<u8> se, bool full_shape, MutVolRef<u8> dst) noexcept {
+    return morph_nd_impl<false, true>(src, se, full_shape, dst);
+}
+
+namespace {
+
+template <bool IsBinary, typename T>
+Error morph_close_nd_impl(VolRef<T> src, VolRef<u8> se, T pad_val, MutVolRef<T> dst, Allocator* alloc) {
+    const usize H = src.extent(0);
+    const usize W = src.extent(1);
+    const usize D = src.extent(2);
+    const usize sh = se.extent(0);
+    const usize sw = se.extent(1);
+    const usize sd = se.extent(2);
+    if (H == 0 || W == 0 || D == 0 || sh == 0 || sw == 0 || sd == 0 ||
+        dst.extent(0) != H || dst.extent(1) != W || dst.extent(2) != D) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    const usize pre_r = sh / 2;
+    const usize post_r = sh - 1 - pre_r;
+    const usize pre_c = sw / 2;
+    const usize post_c = sw - 1 - pre_c;
+    const usize pre_p = sd / 2;
+    const usize post_p = sd - 1 - pre_p;
+    const usize pH = H + pre_r + post_r;
+    const usize pW = W + pre_c + post_c;
+    const usize pD = D + pre_p + post_p;
+    const usize pTot = pH * pW * pD;
+
+    ArenaTemp scratch = get_scratch(alloc);
+    Array<T> pad_src(pTot, pad_val, scratch.allocator());
+    Array<T> pad_dil(pTot, pad_val, scratch.allocator());
+    Array<T> pad_ero(pTot, pad_val, scratch.allocator());
+
+    const usize inHW = H * W;
+    const usize pHW = pH * pW;
+    const T* sp = src.data();
+    for (usize p = 0; p < D; ++p) {
+        for (usize c = 0; c < W; ++c) {
+            const usize s_off = p * inHW + c * H;
+            const usize d_off = (p + pre_p) * pHW + (c + pre_c) * pH + pre_r;
+            if constexpr (IsBinary) {
+                for (usize r = 0; r < H; ++r) {
+                    pad_src[d_off + r] = (sp[s_off + r] != u8{0}) ? u8{1} : u8{0};
+                }
+            } else {
+                copy_n(sp + s_off, H, pad_src.data() + d_off);
+            }
+        }
+    }
+
+    if (pD == 1 && sd == 1) {
+        const MatRef<u8> se2(ArrayRef<u8>(se.data(), sh * sw), sh, sw);
+        if constexpr (IsBinary) {
+            KEEL_TRY(morph_dilate_binary(MatRef<u8>(pad_src.as_ref(), pH, pW), se2,
+                                         MutMatRef<u8>(pad_dil.as_mut_ref(), pH, pW),
+                                         scratch.allocator()));
+            KEEL_TRY(morph_erode_binary(MatRef<u8>(pad_dil.as_ref(), pH, pW), se2,
+                                        MutMatRef<u8>(pad_ero.as_mut_ref(), pH, pW),
+                                        scratch.allocator()));
+        } else if constexpr (IsSame<T, u8>) {
+            KEEL_TRY(morph_dilate(MatRef<u8>(pad_src.as_ref(), pH, pW), se2,
+                                  MutMatRef<u8>(pad_dil.as_mut_ref(), pH, pW),
+                                  scratch.allocator()));
+            KEEL_TRY(morph_erode(MatRef<u8>(pad_dil.as_ref(), pH, pW), se2,
+                                 MutMatRef<u8>(pad_ero.as_mut_ref(), pH, pW),
+                                 scratch.allocator()));
+        } else {
+            KEEL_TRY(morph_dilate(MatRef<f64>(pad_src.as_ref(), pH, pW), se2,
+                                  MutMatRef<f64>(pad_dil.as_mut_ref(), pH, pW)));
+            KEEL_TRY(morph_erode(MatRef<f64>(pad_dil.as_ref(), pH, pW), se2,
+                                 MutMatRef<f64>(pad_ero.as_mut_ref(), pH, pW)));
+        }
+    } else {
+        KEEL_TRY((morph_nd_impl<false, IsBinary>(VolRef<T>(pad_src.as_ref(), pH, pW, pD), se, false,
+                                                MutVolRef<T>(pad_dil.as_mut_ref(), pH, pW, pD))));
+        KEEL_TRY((morph_nd_impl<true, IsBinary>(VolRef<T>(pad_dil.as_ref(), pH, pW, pD), se, false,
+                                               MutVolRef<T>(pad_ero.as_mut_ref(), pH, pW, pD))));
+    }
+
+    T* dp = dst.data();
+    for (usize p = 0; p < D; ++p) {
+        for (usize c = 0; c < W; ++c) {
+            const usize s_off = (p + pre_p) * pHW + (c + pre_c) * pH + pre_r;
+            const usize d_off = p * inHW + c * H;
+            copy_n(pad_ero.data() + s_off, H, dp + d_off);
+        }
+    }
+    return Error::ok();
+}
+
+} // namespace
+
+Error morph_close_nd(VolRef<f64> src, VolRef<u8> se, f64 pad_val, MutVolRef<f64> dst, Allocator* alloc) {
+    return morph_close_nd_impl<false>(src, se, pad_val, dst, alloc);
+}
+
+Error morph_close_nd(VolRef<u8> src, VolRef<u8> se, u8 pad_val, MutVolRef<u8> dst, Allocator* alloc) {
+    return morph_close_nd_impl<false>(src, se, pad_val, dst, alloc);
+}
+
+Error morph_close_binary_nd(VolRef<u8> src, VolRef<u8> se, MutVolRef<u8> dst, Allocator* alloc) {
+    return morph_close_nd_impl<true>(src, se, u8{0}, dst, alloc);
+}
+
+Error imreconstruct_3d(VolRef<f64> marker, VolRef<f64> mask, i32 conn, MutVolRef<f64> out,
+                       Allocator* alloc) {
+    const usize H = marker.extent(0);
+    const usize W = marker.extent(1);
+    const usize D = marker.extent(2);
+    const usize n = marker.size();
+    if (marker.empty() || mask.extent(0) != H || mask.extent(1) != W || mask.extent(2) != D ||
+        out.extent(0) != H || out.extent(1) != W || out.extent(2) != D) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    if (conn != 6 && conn != 18) conn = 26;
+    const f64* mk = marker.data();
+    const f64* msk = mask.data();
+    f64* op = out.data();
+    for (usize i = 0; i < n; ++i) {
+        if (is_nan(mk[i]) || is_nan(msk[i])) {
+            return Error{ErrorCode::InvalidArgument, 0};
+        }
+    }
+    ArenaTemp scratch = get_scratch(alloc);
+    Array<f64> mask_copy(scratch.allocator());
+    const f64* mask_ref = msk;
+    if (op == msk) {
+        mask_copy.resize(n);
+        copy_n(msk, n, mask_copy.data());
+        mask_ref = mask_copy.data();
+    }
+    for (usize i = 0; i < n; ++i) {
+        op[i] = min(mk[i], mask_ref[i]);
+    }
+
+    Off3D nbr[26];
+    const i32 nnb = build_conn3d_offsets(conn, nbr);
+    const i32 hi = as<i32>(H), wi = as<i32>(W), di = as<i32>(D);
+    const usize hw = H * W;
+    auto idx_of = [H, hw](i32 r, i32 c, i32 p) noexcept -> usize {
+        return as<usize>(p) * hw + as<usize>(c) * H + as<usize>(r);
+    };
+
+    for (i32 p = 0; p < di; ++p) {
+        for (i32 c = 0; c < wi; ++c) {
+            for (i32 r = 0; r < hi; ++r) {
+                const usize i = idx_of(r, c, p);
+                f64 m = op[i];
+                for (i32 k = 0; k < nnb; ++k) {
+                    const i32 nr = r + nbr[k].dr;
+                    const i32 nc = c + nbr[k].dc;
+                    const i32 np = p + nbr[k].dp;
+                    if (nr < 0 || nr >= hi || nc < 0 || nc >= wi || np < 0 || np >= di) continue;
+                    const usize q = idx_of(nr, nc, np);
+                    if (q < i && op[q] > m) m = op[q];
+                }
+                op[i] = min(m, mask_ref[i]);
+            }
+        }
+    }
+
+    struct Coord3 {
+        i32 r, c, p;
+    };
+    Array<Coord3> fifo(scratch.allocator());
+    fifo.reserve(n / 8 + 1);
+    for (i32 p = di - 1; p >= 0; --p) {
+        for (i32 c = wi - 1; c >= 0; --c) {
+            for (i32 r = hi - 1; r >= 0; --r) {
+                const usize i = idx_of(r, c, p);
+                f64 m = op[i];
+                for (i32 k = 0; k < nnb; ++k) {
+                    const i32 nr = r + nbr[k].dr;
+                    const i32 nc = c + nbr[k].dc;
+                    const i32 np = p + nbr[k].dp;
+                    if (nr < 0 || nr >= hi || nc < 0 || nc >= wi || np < 0 || np >= di) continue;
+                    const usize q = idx_of(nr, nc, np);
+                    if (q > i && op[q] > m) m = op[q];
+                }
+                op[i] = min(m, mask_ref[i]);
+                for (i32 k = 0; k < nnb; ++k) {
+                    const i32 nr = r + nbr[k].dr;
+                    const i32 nc = c + nbr[k].dc;
+                    const i32 np = p + nbr[k].dp;
+                    if (nr < 0 || nr >= hi || nc < 0 || nc >= wi || np < 0 || np >= di) continue;
+                    const usize q = idx_of(nr, nc, np);
+                    if (q > i && op[q] < op[i] && op[q] < mask_ref[q]) {
+                        fifo.push_back(Coord3{r, c, p});
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    usize head = 0;
+    while (head < fifo.size()) {
+        const Coord3 u = fifo[head++];
+        const f64 jp = op[idx_of(u.r, u.c, u.p)];
+        for (i32 k = 0; k < nnb; ++k) {
+            const i32 nr = u.r + nbr[k].dr;
+            const i32 nc = u.c + nbr[k].dc;
+            const i32 np = u.p + nbr[k].dp;
+            if (nr < 0 || nr >= hi || nc < 0 || nc >= wi || np < 0 || np >= di) continue;
+            const usize q = idx_of(nr, nc, np);
+            if (op[q] < jp && op[q] < mask_ref[q]) {
+                op[q] = min(jp, mask_ref[q]);
+                fifo.push_back(Coord3{nr, nc, np});
+            }
+        }
+    }
+    return Error::ok();
+}
+
+Error imfill_holes_3d(VolRef<u8> bw, i32 conn, MutVolRef<u8> out, Allocator* alloc) {
+    const usize H = bw.extent(0), W = bw.extent(1), D = bw.extent(2);
+    const usize n = bw.size();
+    if (bw.empty() || out.extent(0) != H || out.extent(1) != W || out.extent(2) != D) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    if (conn != 6 && conn != 18) conn = 26;
+    ArenaTemp scratch = get_scratch(alloc);
+    Array<u8> ext(n, u8{0}, scratch.allocator());
+    Array<usize> q(scratch.allocator());
+    q.reserve(n / 8 + 1);
+    const u8* bp = bw.data();
+    const usize hw = H * W;
+
+    for (usize p = 0; p < D; ++p) {
+        for (usize c = 0; c < W; ++c) {
+            for (usize r = 0; r < H; ++r) {
+                if (on_selected_border(r, c, p, H, W, D, 0x3Fu)) {
+                    const usize idx = p * hw + c * H + r;
+                    if (bp[idx] == u8{0} && ext[idx] == u8{0}) {
+                        ext[idx] = u8{1};
+                        q.push_back(idx);
+                    }
+                }
+            }
+        }
+    }
+
+    Off3D nbr[26];
+    const i32 nnb = build_conn3d_offsets(conn, nbr);
+    const i32 hi = as<i32>(H), wi = as<i32>(W), di = as<i32>(D);
+    usize head = 0;
+    while (head < q.size()) {
+        const usize curr = q[head++];
+        const i32 p = as<i32>(curr / hw);
+        const usize rem = curr % hw;
+        const i32 c = as<i32>(rem / H);
+        const i32 r = as<i32>(rem % H);
+        for (i32 k = 0; k < nnb; ++k) {
+            const i32 nr = r + nbr[k].dr;
+            const i32 nc = c + nbr[k].dc;
+            const i32 np = p + nbr[k].dp;
+            if (nr < 0 || nr >= hi || nc < 0 || nc >= wi || np < 0 || np >= di) continue;
+            const usize nb = as<usize>(np) * hw + as<usize>(nc) * H + as<usize>(nr);
+            if (bp[nb] == u8{0} && ext[nb] == u8{0}) {
+                ext[nb] = u8{1};
+                q.push_back(nb);
+            }
+        }
+    }
+
+    u8* op = out.data();
+    for (usize i = 0; i < n; ++i) {
+        op[i] = (ext[i] == u8{0}) ? u8{1} : u8{0};
+    }
+    return Error::ok();
+}
+
+Error imfill_holes_3d(VolRef<f64> img, i32 conn, MutVolRef<f64> out, Allocator* alloc) {
+    const usize H = img.extent(0), W = img.extent(1), D = img.extent(2);
+    const usize n = img.size();
+    if (img.empty() || out.extent(0) != H || out.extent(1) != W || out.extent(2) != D) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    ArenaTemp scratch = get_scratch(alloc);
+    Array<f64> marker(n, scratch.allocator());
+    Array<f64> mask(n, scratch.allocator());
+    Array<f64> recon(n, scratch.allocator());
+    const f64 neg_inf = -Limits<f64>::infinity();
+    const f64* ip = img.data();
+    const usize hw = H * W;
+    for (usize p = 0; p < D; ++p) {
+        for (usize c = 0; c < W; ++c) {
+            for (usize r = 0; r < H; ++r) {
+                const usize idx = p * hw + c * H + r;
+                const f64 ic = -ip[idx];
+                mask[idx] = ic;
+                marker[idx] = on_selected_border(r, c, p, H, W, D, 0x3Fu) ? ic : neg_inf;
+            }
+        }
+    }
+    KEEL_TRY(imreconstruct_3d(VolRef<f64>(marker.as_ref(), H, W, D),
+                              VolRef<f64>(mask.as_ref(), H, W, D), conn,
+                              MutVolRef<f64>(recon.as_mut_ref(), H, W, D), scratch.allocator()));
+    f64* op = out.data();
+    for (usize i = 0; i < n; ++i) {
+        op[i] = -recon[i];
+    }
+    return Error::ok();
+}
+
+Error imfill_seeds(VolRef<u8> bw, ArrayRef<usize> seed_indices_0based, i32 conn, MutVolRef<u8> out,
+                   Allocator* alloc) {
+    const usize H = bw.extent(0), W = bw.extent(1), D = bw.extent(2);
+    const usize n = bw.size();
+    if (bw.empty() || out.extent(0) != H || out.extent(1) != W || out.extent(2) != D) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    const u8* bp = bw.data();
+    u8* op = out.data();
+    for (usize i = 0; i < n; ++i) {
+        op[i] = (bp[i] != u8{0}) ? u8{1} : u8{0};
+    }
+
+    ArenaTemp scratch = get_scratch(alloc);
+    Array<usize> q(scratch.allocator());
+    q.reserve(seed_indices_0based.size() * 4 + 16);
+    for (usize idx : seed_indices_0based) {
+        if (idx < n && op[idx] == u8{0}) {
+            op[idx] = u8{1};
+            q.push_back(idx);
+        }
+    }
+
+    Off3D nbr[26];
+    const i32 nnb = (D > 1) ? build_conn3d_offsets(conn, nbr) : build_conn2d_offsets(conn, nbr);
+    const i32 hi = as<i32>(H), wi = as<i32>(W), di = as<i32>(D);
+    const usize hw = H * W;
+    usize head = 0;
+    while (head < q.size()) {
+        const usize curr = q[head++];
+        const i32 p = as<i32>(curr / hw);
+        const usize rem = curr % hw;
+        const i32 c = as<i32>(rem / H);
+        const i32 r = as<i32>(rem % H);
+        for (i32 k = 0; k < nnb; ++k) {
+            const i32 nr = r + nbr[k].dr;
+            const i32 nc = c + nbr[k].dc;
+            const i32 np = p + nbr[k].dp;
+            if (nr < 0 || nr >= hi || nc < 0 || nc >= wi || np < 0 || np >= di) continue;
+            const usize nb = as<usize>(np) * hw + as<usize>(nc) * H + as<usize>(nr);
+            if (op[nb] == u8{0}) {
+                op[nb] = u8{1};
+                q.push_back(nb);
+            }
+        }
+    }
+    return Error::ok();
+}
+
+Error imregionalmax_3d(VolRef<f64> img, i32 conn, MutVolRef<u8> out, Allocator* alloc) {
+    const usize H = img.extent(0), W = img.extent(1), D = img.extent(2);
+    const usize n = img.size();
+    if (img.empty() || out.extent(0) != H || out.extent(1) != W || out.extent(2) != D) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    if (conn != 6 && conn != 18) conn = 26;
+    Off3D nbr[26];
+    const i32 nnb = build_conn3d_offsets(conn, nbr);
+    const f64* ip = img.data();
+    u8* op = out.data();
+    fill(op, op + n, u8{0});
+
+    ArenaTemp scratch = get_scratch(alloc);
+    Array<u8> visited(n, u8{0}, scratch.allocator());
+    Array<usize> comp(scratch.allocator());
+    Array<usize> q(scratch.allocator());
+    const i32 hi = as<i32>(H), wi = as<i32>(W), di = as<i32>(D);
+    const usize hw = H * W;
+
+    for (usize i = 0; i < n; ++i) {
+        if (visited[i] != u8{0}) continue;
+        visited[i] = u8{1};
+        const f64 v0 = ip[i];
+        if (is_nan(v0)) continue;
+        comp.clear();
+        q.clear();
+        comp.push_back(i);
+        q.push_back(i);
+        bool has_higher = false;
+        usize head = 0;
+        while (head < q.size()) {
+            const usize curr = q[head++];
+            const i32 p = as<i32>(curr / hw);
+            const usize rem = curr % hw;
+            const i32 c = as<i32>(rem / H);
+            const i32 r = as<i32>(rem % H);
+            for (i32 k = 0; k < nnb; ++k) {
+                const i32 nr = r + nbr[k].dr;
+                const i32 nc = c + nbr[k].dc;
+                const i32 np = p + nbr[k].dp;
+                if (nr < 0 || nr >= hi || nc < 0 || nc >= wi || np < 0 || np >= di) continue;
+                const usize nb = as<usize>(np) * hw + as<usize>(nc) * H + as<usize>(nr);
+                const f64 vn = ip[nb];
+                if (vn > v0) {
+                    has_higher = true;
+                } else if (vn == v0 && visited[nb] == u8{0}) {
+                    visited[nb] = u8{1};
+                    comp.push_back(nb);
+                    q.push_back(nb);
+                }
+            }
+        }
+        if (!has_higher) {
+            for (usize idx : comp) op[idx] = u8{1};
+        }
+    }
+    return Error::ok();
+}
+
+Error imregionalmin_3d(VolRef<f64> img, i32 conn, MutVolRef<u8> out, Allocator* alloc) {
+    const usize H = img.extent(0), W = img.extent(1), D = img.extent(2);
+    const usize n = img.size();
+    if (img.empty() || out.extent(0) != H || out.extent(1) != W || out.extent(2) != D) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    ArenaTemp scratch = get_scratch(alloc);
+    Array<f64> inv(n, scratch.allocator());
+    const f64* ip = img.data();
+    for (usize i = 0; i < n; ++i) inv[i] = -ip[i];
+    return imregionalmax_3d(VolRef<f64>(inv.as_ref(), H, W, D), conn, out, scratch.allocator());
+}
+
+Error imclearborder_nd(VolRef<u8> bw, i32 conn, MutVolRef<u8> out, Allocator* alloc) {
+    const usize H = bw.extent(0), W = bw.extent(1), D = bw.extent(2);
+    const usize n = bw.size();
+    if (bw.empty() || out.extent(0) != H || out.extent(1) != W || out.extent(2) != D) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    if (D == 1) {
+        return imclearborder_binary(MatRef<u8>(ArrayRef<u8>(bw.data(), n), H, W), conn,
+                                    MutMatRef<u8>(MutArrayRef<u8>(out.data(), n), H, W), alloc);
+    }
+    ArenaTemp scratch = get_scratch(alloc);
+    Array<f64> marker(n, 0.0, scratch.allocator());
+    Array<f64> mask(n, 0.0, scratch.allocator());
+    Array<f64> recon(n, 0.0, scratch.allocator());
+    const u8* bp = bw.data();
+    const usize hw = H * W;
+    for (usize p = 0; p < D; ++p) {
+        for (usize c = 0; c < W; ++c) {
+            for (usize r = 0; r < H; ++r) {
+                const usize idx = p * hw + c * H + r;
+                if (bp[idx] != u8{0}) {
+                    mask[idx] = 1.0;
+                    if (on_selected_border(r, c, p, H, W, D, 0x3Fu)) marker[idx] = 1.0;
+                }
+            }
+        }
+    }
+    KEEL_TRY(imreconstruct_3d(VolRef<f64>(marker.as_ref(), H, W, D),
+                              VolRef<f64>(mask.as_ref(), H, W, D), conn,
+                              MutVolRef<f64>(recon.as_mut_ref(), H, W, D), scratch.allocator()));
+    u8* op = out.data();
+    for (usize i = 0; i < n; ++i) {
+        op[i] = (bp[i] != u8{0} && recon[i] == 0.0) ? u8{1} : u8{0};
+    }
+    return Error::ok();
+}
+
+Error imclearborder_nd(VolRef<f64> img, i32 conn, f64 class_min, MutVolRef<f64> out, Allocator* alloc) {
+    const usize H = img.extent(0), W = img.extent(1), D = img.extent(2);
+    const usize n = img.size();
+    if (img.empty() || out.extent(0) != H || out.extent(1) != W || out.extent(2) != D) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    ArenaTemp scratch = get_scratch(alloc);
+    Array<f64> recon(n, 0.0, scratch.allocator());
+    KEEL_TRY(imkeepborder_nd(img, conn, 0x3Fu, class_min,
+                             MutVolRef<f64>(recon.as_mut_ref(), H, W, D), scratch.allocator()));
+    const f64* ip = img.data();
+    f64* op = out.data();
+    for (usize i = 0; i < n; ++i) {
+        op[i] = ip[i] - recon[i];
+    }
+    return Error::ok();
+}
+
+Error imkeepborder_nd(VolRef<u8> bw, i32 conn, u32 border_mask, MutVolRef<u8> out, Allocator* alloc) {
+    const usize H = bw.extent(0), W = bw.extent(1), D = bw.extent(2);
+    const usize n = bw.size();
+    if (bw.empty() || out.extent(0) != H || out.extent(1) != W || out.extent(2) != D) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    ArenaTemp scratch = get_scratch(alloc);
+    Array<f64> marker(n, 0.0, scratch.allocator());
+    Array<f64> mask(n, 0.0, scratch.allocator());
+    Array<f64> recon(n, 0.0, scratch.allocator());
+    const u8* bp = bw.data();
+    const usize hw = H * W;
+    for (usize p = 0; p < D; ++p) {
+        for (usize c = 0; c < W; ++c) {
+            for (usize r = 0; r < H; ++r) {
+                const usize idx = p * hw + c * H + r;
+                if (bp[idx] != u8{0}) {
+                    mask[idx] = 1.0;
+                    if (on_selected_border(r, c, p, H, W, D, border_mask)) marker[idx] = 1.0;
+                }
+            }
+        }
+    }
+    if (D == 1) {
+        KEEL_TRY(imreconstruct(MatRef<f64>(marker.as_ref(), H, W),
+                               MatRef<f64>(mask.as_ref(), H, W), conn,
+                               MutMatRef<f64>(recon.as_mut_ref(), H, W), scratch.allocator()));
+    } else {
+        KEEL_TRY(imreconstruct_3d(VolRef<f64>(marker.as_ref(), H, W, D),
+                                  VolRef<f64>(mask.as_ref(), H, W, D), conn,
+                                  MutVolRef<f64>(recon.as_mut_ref(), H, W, D), scratch.allocator()));
+    }
+    u8* op = out.data();
+    for (usize i = 0; i < n; ++i) {
+        op[i] = (recon[i] != 0.0) ? u8{1} : u8{0};
+    }
+    return Error::ok();
+}
+
+Error imkeepborder_nd(VolRef<f64> img, i32 conn, u32 border_mask, f64 class_min,
+                      MutVolRef<f64> out, Allocator* alloc) {
+    const usize H = img.extent(0), W = img.extent(1), D = img.extent(2);
+    const usize n = img.size();
+    if (img.empty() || out.extent(0) != H || out.extent(1) != W || out.extent(2) != D) {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    ArenaTemp scratch = get_scratch(alloc);
+    Array<f64> marker(n, class_min, scratch.allocator());
+    const f64* ip = img.data();
+    const usize hw = H * W;
+    for (usize p = 0; p < D; ++p) {
+        for (usize c = 0; c < W; ++c) {
+            for (usize r = 0; r < H; ++r) {
+                if (on_selected_border(r, c, p, H, W, D, border_mask)) {
+                    const usize idx = p * hw + c * H + r;
+                    marker[idx] = ip[idx];
+                }
+            }
+        }
+    }
+    if (D == 1) {
+        return imreconstruct(MatRef<f64>(marker.as_ref(), H, W),
+                             MatRef<f64>(ArrayRef<f64>(img.data(), n), H, W), conn,
+                             MutMatRef<f64>(MutArrayRef<f64>(out.data(), n), H, W), scratch.allocator());
+    }
+    return imreconstruct_3d(VolRef<f64>(marker.as_ref(), H, W, D), img, conn, out, scratch.allocator());
 }
 
 } // namespace stem::image

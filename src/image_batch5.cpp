@@ -63,9 +63,19 @@ struct RotMat3 {
 }
 
 [[nodiscard]] f64 trilinear_sample(VolRef<f64> in, f64 sr, f64 sc, f64 sd, f64 fill_value) noexcept {
+    const i64 H = as<i64>(in.extent(0));
+    const i64 W = as<i64>(in.extent(1));
+    const i64 D = as<i64>(in.extent(2));
+    if (sr < 0.0 || sr > as<f64>(H - 1) || sc < 0.0 || sc > as<f64>(W - 1) ||
+        sd < 0.0 || sd > as<f64>(D - 1)) {
+        return fill_value;
+    }
     const i64 r0 = as<i64>(keel::floor(sr));
     const i64 c0 = as<i64>(keel::floor(sc));
     const i64 d0 = as<i64>(keel::floor(sd));
+    const i64 r1 = keel::min(r0 + 1, H - 1);
+    const i64 c1 = keel::min(c0 + 1, W - 1);
+    const i64 d1 = keel::min(d0 + 1, D - 1);
     const f64 fr = sr - as<f64>(r0);
     const f64 fc = sc - as<f64>(c0);
     const f64 fd = sd - as<f64>(d0);
@@ -73,14 +83,14 @@ struct RotMat3 {
     const f64 wc0 = 1.0 - fc;
     const f64 wd0 = 1.0 - fd;
 
-    const f64 v000 = get_voxel(in, r0,      c0,      d0,      fill_value);
-    const f64 v010 = get_voxel(in, r0,      c0 + 1,  d0,      fill_value);
-    const f64 v100 = get_voxel(in, r0 + 1,  c0,      d0,      fill_value);
-    const f64 v110 = get_voxel(in, r0 + 1,  c0 + 1,  d0,      fill_value);
-    const f64 v001 = get_voxel(in, r0,      c0,      d0 + 1,  fill_value);
-    const f64 v011 = get_voxel(in, r0,      c0 + 1,  d0 + 1,  fill_value);
-    const f64 v101 = get_voxel(in, r0 + 1,  c0,      d0 + 1,  fill_value);
-    const f64 v111 = get_voxel(in, r0 + 1,  c0 + 1,  d0 + 1,  fill_value);
+    const f64 v000 = get_voxel(in, r0, c0, d0, fill_value);
+    const f64 v010 = get_voxel(in, r0, c1, d0, fill_value);
+    const f64 v100 = get_voxel(in, r1, c0, d0, fill_value);
+    const f64 v110 = get_voxel(in, r1, c1, d0, fill_value);
+    const f64 v001 = get_voxel(in, r0, c0, d1, fill_value);
+    const f64 v011 = get_voxel(in, r0, c1, d1, fill_value);
+    const f64 v101 = get_voxel(in, r1, c0, d1, fill_value);
+    const f64 v111 = get_voxel(in, r1, c1, d1, fill_value);
 
     const f64 c00 = wr0 * v000 + fr * v100;
     const f64 c10 = wr0 * v010 + fr * v110;
@@ -92,6 +102,13 @@ struct RotMat3 {
 }
 
 [[nodiscard]] f64 tricubic_sample(VolRef<f64> in, f64 sr, f64 sc, f64 sd, f64 fill_value) noexcept {
+    const i64 H = as<i64>(in.extent(0));
+    const i64 W = as<i64>(in.extent(1));
+    const i64 D = as<i64>(in.extent(2));
+    if (sr < 0.0 || sr > as<f64>(H - 1) || sc < 0.0 || sc > as<f64>(W - 1) ||
+        sd < 0.0 || sd > as<f64>(D - 1)) {
+        return fill_value;
+    }
     const i64 r0 = as<i64>(keel::floor(sr));
     const i64 c0 = as<i64>(keel::floor(sc));
     const i64 d0 = as<i64>(keel::floor(sd));

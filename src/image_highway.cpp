@@ -100,17 +100,19 @@ void RgbToGrayI16(const i16* r, const i16* g, const i16* b, i16* out, usize n) {
 }
 
 void RgbToGrayF32(const f32* r, const f32* g, const f32* b, f32* out, usize n) {
-    const hn::ScalableTag<f32> df;
+    const hn::ScalableTag<f64> df;
+    const hn::Rebind<f32, decltype(df)> df32;
     const usize lanes = hn::Lanes(df);
-    const auto kr = hn::Set(df, as<f32>(kLumaR));
-    const auto kg = hn::Set(df, as<f32>(kLumaG));
-    const auto kb = hn::Set(df, as<f32>(kLumaB));
+    const auto kr = hn::Set(df, kLumaR);
+    const auto kg = hn::Set(df, kLumaG);
+    const auto kb = hn::Set(df, kLumaB);
     usize i = 0;
     for (; i + lanes <= n; i += lanes) {
-        const auto y = hn::MulAdd(kr, hn::LoadU(df, r + i),
-                                  hn::MulAdd(kg, hn::LoadU(df, g + i),
-                                             hn::Mul(kb, hn::LoadU(df, b + i))));
-        hn::StoreU(y, df, out + i);
+        const auto rv = hn::PromoteTo(df, hn::LoadU(df32, r + i));
+        const auto gv = hn::PromoteTo(df, hn::LoadU(df32, g + i));
+        const auto bv = hn::PromoteTo(df, hn::LoadU(df32, b + i));
+        const auto y = hn::MulAdd(kr, rv, hn::MulAdd(kg, gv, hn::Mul(kb, bv)));
+        hn::StoreU(hn::DemoteTo(df32, y), df32, out + i);
     }
     for (; i < n; ++i) {
         out[i] = as<f32>(kLumaR * as<f64>(r[i]) + kLumaG * as<f64>(g[i]) + kLumaB * as<f64>(b[i]));

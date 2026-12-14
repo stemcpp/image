@@ -19,6 +19,17 @@ inline usize clamp_idx(i64 i, usize n) noexcept {
     return as<usize>(i);
 }
 
+inline usize sym_idx(i64 i, usize n) noexcept {
+    while (i < 0 || i >= as<i64>(n)) {
+        if (i < 0) {
+            i = -i - 1;
+        } else {
+            i = 2 * as<i64>(n) - 1 - i;
+        }
+    }
+    return as<usize>(i);
+}
+
 Array<f64> gauss_1d(f64 sigma, i32 radius, Allocator* alloc) {
     const i32 n = 2 * radius + 1;
     Array<f64> k(as<usize>(n), 0.0, alloc);
@@ -36,7 +47,7 @@ Array<f64> gauss_1d(f64 sigma, i32 radius, Allocator* alloc) {
 
 void gauss_2d_sep(ArrayRef<f64> in, usize h, usize w, f64 sigma, MutArrayRef<f64> out,
                   Allocator* alloc) {
-    const i32 rad = as<i32>(keel::ceil(3.0 * sigma));
+    const i32 rad = max(i32{1}, as<i32>(keel::ceil(2.0 * sigma)));
     const Array<f64> k = gauss_1d(sigma, rad, alloc);
     Array<f64> tmp(h * w, 0.0, alloc);
 
@@ -178,17 +189,19 @@ Error fibermetric_2d(MatRef<f64> img, ArrayRef<f64> thickness, f64 sensitivity, 
         gauss_2d_sep(img_col_major, height, width, sigma, smoothed.as_mut_ref(),
                      scratch.allocator());
 
-        auto at = [&](usize r, usize c) noexcept -> f64 { return smoothed[c * height + r]; };
+        auto at_sym = [&](i64 r, i64 c) noexcept -> f64 {
+            return smoothed[sym_idx(c, width) * height + sym_idx(r, height)];
+        };
         for (usize cc = 0; cc < width; ++cc) {
-            const usize cm = clamp_idx(as<i64>(cc) - 1, width);
-            const usize cp = clamp_idx(as<i64>(cc) + 1, width);
+            const i64 ic = as<i64>(cc);
             for (usize r = 0; r < height; ++r) {
-                const usize rm = clamp_idx(as<i64>(r) - 1, height);
-                const usize rp = clamp_idx(as<i64>(r) + 1, height);
-                const f64 v = at(r, cc);
-                const f64 ixx = sigma2 * (at(r, cp) - 2.0 * v + at(r, cm));
-                const f64 iyy = sigma2 * (at(rp, cc) - 2.0 * v + at(rm, cc));
-                const f64 ixy = sigma2 * 0.25 * (at(rp, cp) - at(rp, cm) - at(rm, cp) + at(rm, cm));
+                const i64 ir = as<i64>(r);
+                const f64 v = smoothed[cc * height + r];
+                const f64 ixx = sigma2 * 0.25 * (at_sym(ir, ic + 2) - 2.0 * v + at_sym(ir, ic - 2));
+                const f64 iyy = sigma2 * 0.25 * (at_sym(ir + 2, ic) - 2.0 * v + at_sym(ir - 2, ic));
+                const f64 ixy = sigma2 * 0.25 *
+                                (at_sym(ir + 1, ic + 1) - at_sym(ir + 1, ic - 1) -
+                                 at_sym(ir - 1, ic + 1) + at_sym(ir - 1, ic - 1));
 
                 const f64 mean = 0.5 * (ixx + iyy);
                 const f64 diff = 0.5 * (ixx - iyy);
@@ -197,8 +210,7 @@ Error fibermetric_2d(MatRef<f64> img, ArrayRef<f64> thickness, f64 sensitivity, 
                 f64 l2 = mean + disc;
                 if (keel::abs(l1) > keel::abs(l2)) keel::swap(l1, l2);
 
-                if (bright ? (l2 > 0.0) : (l2 < 0.0)) continue;
-                if (l2 == 0.0) continue;
+                if (bright ? (l2 >= 0.0) : (l2 <= 0.0)) continue;
 
                 const f64 rb_sq = (l1 / l2) * (l1 / l2);
                 const f64 s_sq = l1 * l1 + l2 * l2;
