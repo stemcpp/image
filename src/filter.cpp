@@ -9,6 +9,7 @@
 #include "keel/array.h"
 #include "keel/fft.h"
 #include "keel/math.h"
+#include "keel/thread_pool.h"
 
 using namespace keel;
 
@@ -69,12 +70,14 @@ inline f64 sample_sym_2d(const f64* img, i32 r, i32 c, i32 h, i32 w) noexcept {
     return img[as<usize>(c) * as<usize>(h) + as<usize>(r)];
 }
 
-inline f64 med9(f64 p[9]) noexcept {
+template <typename T>
+inline T med9_typed(T p[9]) noexcept {
     auto pix_sort = [&](usize a, usize b) noexcept {
-        if (p[a] > p[b]) {
-            const f64 t = p[a];
-            p[a] = p[b];
-            p[b] = t;
+        const T av = p[a];
+        const T bv = p[b];
+        if (av > bv) {
+            p[a] = bv;
+            p[b] = av;
         }
     };
     pix_sort(1, 2);
@@ -97,6 +100,14 @@ inline f64 med9(f64 p[9]) noexcept {
     pix_sort(6, 4);
     pix_sort(4, 2);
     return p[4];
+}
+
+inline f64 med9(f64 p[9]) noexcept {
+    return med9_typed<f64>(p);
+}
+
+inline u8 med9_u8(u8 p[9]) noexcept {
+    return med9_typed<u8>(p);
 }
 
 // In-place quickselect: puts the k-th smallest element at `data[k]` and partitions
@@ -1383,6 +1394,65 @@ Error medfilt2(MatRef<u8> src, i32 rows, i32 cols, MutMatRef<u8> out, Allocator*
     const u8* src_col_major = src.data();
     u8* out_col_major = out.data();
     ArenaTemp scratch = get_scratch(alloc);
+    if (rows == 3 && cols == 3) {
+        Array<u8> src_copy(scratch.allocator());
+        if (out_col_major == src_col_major) {
+            src_copy.resize_uninit(n);
+            for (usize i = 0; i < n; ++i) src_copy[i] = src_col_major[i];
+            src_col_major = src_copy.data();
+        }
+        const i32 h = as<i32>(height);
+        const i32 w = as<i32>(width);
+        auto run_cols = [&](usize cb, usize ce) noexcept {
+            for (usize oc_u = cb; oc_u < ce; ++oc_u) {
+                const i32 oc = as<i32>(oc_u);
+                u8* dcol = out_col_major + oc_u * height;
+                if (h >= 3 && oc >= 1 && oc + 1 < w) {
+                    const u8* c0 = src_col_major + as<usize>(oc - 1) * height;
+                    const u8* c1 = src_col_major + oc_u * height;
+                    const u8* c2 = src_col_major + as<usize>(oc + 1) * height;
+                    {
+                        u8 p[9] = {u8{0}, c0[0], c0[1], u8{0}, c1[0], c1[1], u8{0}, c2[0], c2[1]};
+                        dcol[0] = med9_u8(p);
+                    }
+                    for (i32 r = 1; r + 1 < h; ++r) {
+                        u8 p[9] = {
+                            c0[r - 1], c0[r], c0[r + 1],
+                            c1[r - 1], c1[r], c1[r + 1],
+                            c2[r - 1], c2[r], c2[r + 1]
+                        };
+                        dcol[r] = med9_u8(p);
+                    }
+                    {
+                        const i32 r = h - 1;
+                        u8 p[9] = {c0[r - 1], c0[r], u8{0}, c1[r - 1], c1[r], u8{0}, c2[r - 1], c2[r], u8{0}};
+                        dcol[r] = med9_u8(p);
+                    }
+                } else {
+                    for (i32 r = 0; r < h; ++r) {
+                        u8 p[9];
+                        usize m = 0;
+                        for (i32 kj = -1; kj <= 1; ++kj) {
+                            const i32 c_in = oc + kj;
+                            for (i32 ki = -1; ki <= 1; ++ki) {
+                                const i32 r_in = r + ki;
+                                p[m++] = (r_in < 0 || r_in >= h || c_in < 0 || c_in >= w)
+                                             ? u8{0}
+                                             : src_col_major[as<usize>(c_in) * height + as<usize>(r_in)];
+                            }
+                        }
+                        dcol[r] = med9_u8(p);
+                    }
+                }
+            }
+        };
+        if (n >= 16384u && width > 1u) {
+            parallel_for(width, usize{1}, run_cols);
+        } else {
+            run_cols(usize{0}, width);
+        }
+        return Error::ok();
+    }
     if ((rows & 1) != 0 && (cols & 1) != 0) {
         const i32 h = as<i32>(height);
         const i32 w = as<i32>(width);
@@ -1483,22 +1553,62 @@ Error medfilt2(MatRef<f64> src_mat, i32 rows, i32 cols, MutMatRef<f64> out, Allo
     const i32 h = as<i32>(height);
     const i32 w = as<i32>(width);
     if (rows == 3 && cols == 3) {
-        for (i32 oc = 0; oc < w; ++oc) {
-            for (i32 orow = 0; orow < h; ++orow) {
-                f64 p[9];
-                usize m = 0;
-                for (i32 kj = 0; kj < 3; ++kj) {
-                    for (i32 ki = 0; ki < 3; ++ki) {
-                        const i32 r_in = orow + ki - 1;
-                        const i32 c_in = oc + kj - 1;
-                        p[m++] = (r_in < 0 || r_in >= h || c_in < 0 || c_in >= w)
-                                     ? 0.0
-                                     : src[as<usize>(c_in) * height + as<usize>(r_in)];
-                    }
-                }
-                out_col_major[as<usize>(oc) * height + as<usize>(orow)] = med9(p);
+        const usize thres = (n >= 16384u && width > 1u) ? usize{1} : (width + usize{1});
+        bool any_nan = false;
+        for (usize i = 0; i < n; ++i) {
+            if (is_nan(src[i])) {
+                any_nan = true;
+                break;
             }
         }
+        parallel_for(width, thres, [&](usize cb, usize ce) noexcept {
+            for (usize oc_u = cb; oc_u < ce; ++oc_u) {
+                const i32 oc = as<i32>(oc_u);
+                f64* dcol = out_col_major + oc_u * height;
+                if (!any_nan && h >= 3 && oc >= 1 && oc + 1 < w) {
+                    const f64* c0 = src + as<usize>(oc - 1) * height;
+                    const f64* c1 = src + oc_u * height;
+                    const f64* c2 = src + as<usize>(oc + 1) * height;
+                    {
+                        f64 p[9] = {0.0, c0[0], c0[1], 0.0, c1[0], c1[1], 0.0, c2[0], c2[1]};
+                        dcol[0] = med9(p);
+                    }
+                    for (i32 r = 1; r + 1 < h; ++r) {
+                        f64 p[9] = {
+                            c0[r - 1], c0[r], c0[r + 1],
+                            c1[r - 1], c1[r], c1[r + 1],
+                            c2[r - 1], c2[r], c2[r + 1]
+                        };
+                        dcol[r] = med9(p);
+                    }
+                    {
+                        const i32 r = h - 1;
+                        f64 p[9] = {c0[r - 1], c0[r], 0.0, c1[r - 1], c1[r], 0.0, c2[r - 1], c2[r], 0.0};
+                        dcol[r] = med9(p);
+                    }
+                } else {
+                    for (i32 orow = 0; orow < h; ++orow) {
+                        f64 p[9];
+                        usize m = 0;
+                        bool win_nan = false;
+                        for (i32 kj = -1; kj <= 1; ++kj) {
+                            const i32 c_in = oc + kj;
+                            for (i32 ki = -1; ki <= 1; ++ki) {
+                                const i32 r_in = orow + ki;
+                                const f64 v = (r_in < 0 || r_in >= h || c_in < 0 || c_in >= w)
+                                                  ? 0.0
+                                                  : src[as<usize>(c_in) * height + as<usize>(r_in)];
+                                if (is_nan(v)) {
+                                    win_nan = true;
+                                }
+                                p[m++] = v;
+                            }
+                        }
+                        dcol[orow] = win_nan ? median_of_buffer(p, 9) : med9(p);
+                    }
+                }
+            }
+        });
         return Error::ok();
     }
 
@@ -1549,6 +1659,77 @@ Error medfilt2_ex(MatRef<f64> src_mat, i32 rows, i32 cols, PadMode pad_mode, f64
 
     const i32 h = as<i32>(height);
     const i32 w = as<i32>(width);
+    if (rows == 3 && cols == 3) {
+        bool any_nan = (pad_mode == PadMode::Constant && is_nan(pad_value));
+        if (!any_nan) {
+            for (usize i = 0; i < n; ++i) {
+                if (is_nan(src[i])) {
+                    any_nan = true;
+                    break;
+                }
+            }
+        }
+        const usize thres = (n >= 16384u && width > 1u) ? usize{1} : (width + usize{1});
+        parallel_for(width, thres, [&](usize cb, usize ce) noexcept {
+            for (usize oc_u = cb; oc_u < ce; ++oc_u) {
+                const i32 oc = as<i32>(oc_u);
+                f64* dcol = out_col_major + oc_u * height;
+                if (!any_nan && h >= 3 && oc >= 1 && oc + 1 < w) {
+                    const f64* c0 = src + as<usize>(oc - 1) * height;
+                    const f64* c1 = src + oc_u * height;
+                    const f64* c2 = src + as<usize>(oc + 1) * height;
+                    {
+                        f64 p[9];
+                        usize m = 0;
+                        for (i32 kj = -1; kj <= 1; ++kj) {
+                            for (i32 ki = -1; ki <= 1; ++ki) {
+                                p[m++] = sample_padded_2d(src, ki, oc + kj, h, w, pad_mode, pad_value);
+                            }
+                        }
+                        dcol[0] = med9(p);
+                    }
+                    for (i32 r = 1; r + 1 < h; ++r) {
+                        f64 p[9] = {
+                            c0[r - 1], c0[r], c0[r + 1],
+                            c1[r - 1], c1[r], c1[r + 1],
+                            c2[r - 1], c2[r], c2[r + 1]
+                        };
+                        dcol[r] = med9(p);
+                    }
+                    {
+                        const i32 r = h - 1;
+                        f64 p[9];
+                        usize m = 0;
+                        for (i32 kj = -1; kj <= 1; ++kj) {
+                            for (i32 ki = -1; ki <= 1; ++ki) {
+                                p[m++] = sample_padded_2d(src, r + ki, oc + kj, h, w, pad_mode, pad_value);
+                            }
+                        }
+                        dcol[r] = med9(p);
+                    }
+                } else {
+                    for (i32 orow = 0; orow < h; ++orow) {
+                        f64 p[9];
+                        usize m = 0;
+                        bool win_nan = false;
+                        for (i32 kj = -1; kj <= 1; ++kj) {
+                            for (i32 ki = -1; ki <= 1; ++ki) {
+                                const f64 v = sample_padded_2d(
+                                    src, orow + ki, oc + kj, h, w, pad_mode, pad_value);
+                                if (is_nan(v)) {
+                                    win_nan = true;
+                                }
+                                p[m++] = v;
+                            }
+                        }
+                        dcol[orow] = win_nan ? median_of_buffer(p, 9) : med9(p);
+                    }
+                }
+            }
+        });
+        return Error::ok();
+    }
+
     const i32 half_r = rows / 2;
     const i32 half_c = cols / 2;
     Array<f64> window(as<usize>(rows) * as<usize>(cols), 0.0, scratch.allocator());

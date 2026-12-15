@@ -13,6 +13,7 @@
 #include "keel/math.h"
 #include "keel/memory.h"
 #include "keel/static_array.h"
+#include "keel/thread_pool.h"
 
 using namespace keel;
 
@@ -64,12 +65,11 @@ Result<StrelMask> strel_disk_euclidean(f64 r, Allocator* alloc) {
     return out;
 }
 
-template <bool IsErode>
-void block_van_herk(const u8* in, u8* out, i32 n, i32 lo, i32 hi, u8* padded, u8* prefix,
-                    u8* suffix) noexcept {
-    auto reduce = [](u8 a, u8 b) noexcept -> u8 { return IsErode ? min(a, b) : max(a, b); };
+template <typename T, bool IsErode>
+void block_van_herk_typed(const T* in, T* out, i32 n, i32 lo, i32 hi, T pad, T* padded, T* prefix,
+                          T* suffix) noexcept {
+    auto reduce = [](T a, T b) noexcept -> T { return IsErode ? min(a, b) : max(a, b); };
     const i32 k = hi - lo + 1;
-    const u8 pad = IsErode ? u8{255} : u8{0};
     const i32 off = -lo;
     const i32 m = n + k - 1;
 
@@ -99,6 +99,146 @@ void block_van_herk(const u8* in, u8* out, i32 n, i32 lo, i32 hi, u8* padded, u8
     }
     for (i32 r = 0; r < n; ++r) {
         out[r] = reduce(suffix[r], prefix[r + k - 1]);
+    }
+}
+
+struct VanHerkRun {
+    i32 lo;
+    i32 hi;
+    i32 dc_min;
+    i32 dc_max;
+};
+
+struct VanHerkPlan {
+    Array<VanHerkRun> runs;
+    Array<i32> col_run;
+    Array<i32> col_dc;
+    i32 max_k = 1;
+
+    explicit VanHerkPlan(Allocator* a) noexcept
+        : runs(a), col_run(a), col_dc(a) {}
+};
+
+VanHerkPlan build_van_herk_plan(ArrayRef<u8> se_col_major, i32 sh, i32 sw, i32 half_r,
+                                i32 half_c, Allocator* alloc) {
+    VanHerkPlan plan(alloc);
+    for (i32 kj = 0; kj < sw; ++kj) {
+        i32 ki_lo = -1;
+        i32 ki_hi = -1;
+        for (i32 ki = 0; ki < sh; ++ki) {
+            if (se_col_major[as<usize>(kj) * as<usize>(sh) + as<usize>(ki)] != 0) {
+                if (ki_lo < 0) {
+                    ki_lo = ki;
+                }
+                ki_hi = ki;
+            }
+        }
+        if (ki_lo < 0) {
+            continue;
+        }
+        const i32 lo = ki_lo - half_r;
+        const i32 hi = ki_hi - half_r;
+        const i32 dc = kj - half_c;
+        i32 rid = -1;
+        for (i32 t = 0; t < as<i32>(plan.runs.size()); ++t) {
+            if (plan.runs[as<usize>(t)].lo == lo && plan.runs[as<usize>(t)].hi == hi) {
+                rid = t;
+                break;
+            }
+        }
+        if (rid < 0) {
+            rid = as<i32>(plan.runs.size());
+            plan.runs.push_back(VanHerkRun{lo, hi, dc, dc});
+        } else {
+            VanHerkRun& r = plan.runs[as<usize>(rid)];
+            r.dc_min = min(r.dc_min, dc);
+            r.dc_max = max(r.dc_max, dc);
+        }
+        plan.col_run.push_back(rid);
+        plan.col_dc.push_back(dc);
+        plan.max_k = max(plan.max_k, hi - lo + 1);
+    }
+    return plan;
+}
+
+template <typename T, bool IsErode>
+void morph_van_herk_tiled(const T* src, T* dst, usize height, usize width, i32 sw,
+                          T init_val, const VanHerkPlan& plan, Allocator* alloc) {
+    const i32 h = as<i32>(height);
+    const i32 w = as<i32>(width);
+    const usize n = height * width;
+    constexpr i32 kTileCols = 64;
+    const usize num_tiles = as<usize>((w + kTileCols - 1) / kTileCols);
+    const usize thres = (n >= 16384u && num_tiles > 1u) ? usize{1} : (num_tiles + usize{1});
+    const i32 max_span = kTileCols + sw;
+
+    auto run_tiles = [&](usize tb, usize te, Allocator* tile_alloc) {
+        ArenaTemp tls = get_scratch(tile_alloc);
+        Array<T> buf_p(as<usize>(h + plan.max_k), tls.allocator());
+        Array<T> buf_g(as<usize>(h + plan.max_k), tls.allocator());
+        Array<T> buf_h(as<usize>(h + plan.max_k), tls.allocator());
+        Array<T> vert_tile(as<usize>(max_span) * height, tls.allocator());
+
+        for (usize ti = tb; ti < te; ++ti) {
+            const i32 oc_beg = as<i32>(ti) * kTileCols;
+            const i32 oc_end = min(w, oc_beg + kTileCols);
+            const usize tile_elems = as<usize>(oc_end - oc_beg) * height;
+            T* dst_tile = dst + as<usize>(oc_beg) * height;
+            for (usize i = 0; i < tile_elems; ++i) {
+                dst_tile[i] = init_val;
+            }
+
+            for (i32 rid = 0; rid < as<i32>(plan.runs.size()); ++rid) {
+                const VanHerkRun& run = plan.runs[as<usize>(rid)];
+                const i32 ic_beg = max(i32{0}, oc_beg + run.dc_min);
+                const i32 ic_end = min(w, oc_end + run.dc_max);
+                if (ic_beg >= ic_end) {
+                    continue;
+                }
+                for (i32 c = ic_beg; c < ic_end; ++c) {
+                    block_van_herk_typed<T, IsErode>(
+                        src + as<usize>(c) * height,
+                        vert_tile.data() + as<usize>(c - ic_beg) * height,
+                        h, run.lo, run.hi, init_val,
+                        buf_p.data(), buf_g.data(), buf_h.data());
+                }
+                for (i32 ci = 0; ci < as<i32>(plan.col_run.size()); ++ci) {
+                    if (plan.col_run[as<usize>(ci)] != rid) {
+                        continue;
+                    }
+                    const i32 dc = plan.col_dc[as<usize>(ci)];
+                    const i32 oc0 = max(oc_beg, -dc);
+                    const i32 oc1 = min(oc_end, w - dc);
+                    for (i32 oc = oc0; oc < oc1; ++oc) {
+                        T* dcol = dst + as<usize>(oc) * height;
+                        const T* vcol = vert_tile.data() + as<usize>(oc + dc - ic_beg) * height;
+                        if constexpr (IsSame<T, u8>) {
+                            if constexpr (IsErode) {
+                                detail::min_inplace_u8(dcol, vcol, height);
+                            } else {
+                                detail::max_inplace_u8(dcol, vcol, height);
+                            }
+                        } else {
+                            for (usize r = 0; r < height; ++r) {
+                                if constexpr (IsErode) {
+                                    if (vcol[r] < dcol[r]) dcol[r] = vcol[r];
+                                } else {
+                                    if (vcol[r] > dcol[r]) dcol[r] = vcol[r];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    if (thres == usize{1}) {
+        parallel_for(num_tiles, usize{1}, [&](usize tb, usize te) {
+            run_tiles(tb, te, nullptr);
+        });
+    } else {
+        run_tiles(usize{0}, num_tiles, alloc);
     }
 }
 
@@ -167,80 +307,8 @@ Error morph_flat_u8_impl(MatRef<u8> src_mat, MatRef<u8> se_mat, MutMatRef<u8> ds
 
     if (van_herk_eligible(se_col_major, sh, sw, half_r, half_c)) {
         const u8 init_val = IsErode ? u8{255} : u8{0};
-        for (usize i = 0; i < n; ++i) {
-            dst[i] = init_val;
-        }
-        struct Run {
-            i32 lo;
-            i32 hi;
-        };
-        Array<Run> runs(scratch.allocator());
-        Array<i32> col_run(scratch.allocator());
-        Array<i32> col_dc(scratch.allocator());
-        i32 max_k = 1;
-        for (i32 kj = 0; kj < sw; ++kj) {
-            i32 ki_lo = -1;
-            i32 ki_hi = -1;
-            for (i32 ki = 0; ki < sh; ++ki) {
-                if (se_col_major[as<usize>(kj) * as<usize>(sh) + as<usize>(ki)] != 0) {
-                    if (ki_lo < 0) {
-                        ki_lo = ki;
-                    }
-                    ki_hi = ki;
-                }
-            }
-            if (ki_lo < 0) {
-                continue;
-            }
-            const i32 lo = ki_lo - half_r;
-            const i32 hi = ki_hi - half_r;
-            i32 rid = -1;
-            for (i32 t = 0; t < as<i32>(runs.size()); ++t) {
-                if (runs[as<usize>(t)].lo == lo && runs[as<usize>(t)].hi == hi) {
-                    rid = t;
-                    break;
-                }
-            }
-            if (rid < 0) {
-                rid = as<i32>(runs.size());
-                runs.push_back(Run{lo, hi});
-            }
-            col_run.push_back(rid);
-            col_dc.push_back(kj - half_c);
-            max_k = max(max_k, hi - lo + 1);
-        }
-
-        Array<u8> vert(n, scratch.allocator());
-        Array<u8> buf_p(as<usize>(h + max_k), scratch.allocator());
-        Array<u8> buf_g(as<usize>(h + max_k), scratch.allocator());
-        Array<u8> buf_h(as<usize>(h + max_k), scratch.allocator());
-
-        for (i32 rid = 0; rid < as<i32>(runs.size()); ++rid) {
-            const i32 lo = runs[as<usize>(rid)].lo;
-            const i32 hi = runs[as<usize>(rid)].hi;
-            for (i32 c = 0; c < w; ++c) {
-                block_van_herk<IsErode>(src + as<usize>(c) * height,
-                                        vert.data() + as<usize>(c) * height, h, lo, hi,
-                                        buf_p.data(), buf_g.data(), buf_h.data());
-            }
-            for (i32 ci = 0; ci < as<i32>(col_run.size()); ++ci) {
-                if (col_run[as<usize>(ci)] != rid) {
-                    continue;
-                }
-                const i32 dc = col_dc[as<usize>(ci)];
-                const i32 oc0 = max(0, -dc);
-                const i32 oc1 = min(w, w - dc);
-                for (i32 oc = oc0; oc < oc1; ++oc) {
-                    u8* dcol = dst + as<usize>(oc) * height;
-                    const u8* vcol = vert.data() + as<usize>(oc + dc) * height;
-                    if constexpr (IsErode) {
-                        detail::min_inplace_u8(dcol, vcol, height);
-                    } else {
-                        detail::max_inplace_u8(dcol, vcol, height);
-                    }
-                }
-            }
-        }
+        const VanHerkPlan plan = build_van_herk_plan(se_col_major, sh, sw, half_r, half_c, scratch.allocator());
+        morph_van_herk_tiled<u8, IsErode>(src, dst, height, width, sw, init_val, plan, scratch.allocator());
         return Error::ok();
     }
 
@@ -333,7 +401,7 @@ Error morph_flat_u8_impl(MatRef<u8> src_mat, MatRef<u8> se_mat, MutMatRef<u8> ds
 }
 
 template <bool IsErode>
-Error morph_flat_f64_impl(MatRef<f64> src_mat, MatRef<u8> se_mat, MutMatRef<f64> dst_mat) noexcept {
+Error morph_flat_f64_impl(MatRef<f64> src_mat, MatRef<u8> se_mat, MutMatRef<f64> dst_mat) {
     if (src_mat.empty() || se_mat.empty() || dst_mat.rows() != src_mat.rows() ||
         dst_mat.cols() != src_mat.cols()) {
         return Error{ErrorCode::InvalidArgument, 0};
@@ -342,9 +410,18 @@ Error morph_flat_f64_impl(MatRef<f64> src_mat, MatRef<u8> se_mat, MutMatRef<f64>
     const usize width = src_mat.cols();
     const usize se_h = se_mat.rows();
     const usize se_w = se_mat.cols();
-    const ArrayRef<f64> src_col_major(src_mat.data(), src_mat.size());
+    const usize n = src_mat.size();
     const ArrayRef<u8> se_col_major(se_mat.data(), se_mat.size());
-    MutArrayRef<f64> dst_col_major(dst_mat.data(), dst_mat.size());
+    const f64* src = src_mat.data();
+    f64* dst = dst_mat.data();
+
+    ArenaTemp scratch = get_scratch(nullptr);
+    Array<f64> src_copy(scratch.allocator());
+    if (src == dst) {
+        src_copy.resize_uninit(n);
+        for (usize i = 0; i < n; ++i) src_copy[i] = src[i];
+        src = src_copy.data();
+    }
 
     const i32 h = as<i32>(height);
     const i32 w = as<i32>(width);
@@ -352,27 +429,59 @@ Error morph_flat_f64_impl(MatRef<f64> src_mat, MatRef<u8> se_mat, MutMatRef<f64>
     const i32 sw = as<i32>(se_w);
     const i32 half_r = sh / 2;
     const i32 half_c = sw / 2;
-    const f64 qnan = Limits<f64>::quiet_nan();
 
-    for (i32 oc = 0; oc < w; ++oc) {
-        for (i32 orow = 0; orow < h; ++orow) {
-            f64 best = 0.0;
-            bool covered = false;
-            bool any_nan = false;
-            for (i32 kj = 0; kj < sw; ++kj) {
-                const i32 c_in = oc + kj - half_c;
-                if (c_in < 0 || c_in >= w) {
-                    continue;
-                }
-                for (i32 ki = 0; ki < sh; ++ki) {
-                    if (se_col_major[as<usize>(kj) * as<usize>(sh) + as<usize>(ki)] == 0) {
+    bool has_nan = false;
+    for (usize i = 0; i < n; ++i) {
+        if (is_nan(src[i])) {
+            has_nan = true;
+            break;
+        }
+    }
+
+    if (!has_nan && van_herk_eligible(se_col_major, sh, sw, half_r, half_c)) {
+        const f64 init_val = IsErode ? Limits<f64>::infinity() : -Limits<f64>::infinity();
+        const VanHerkPlan plan = build_van_herk_plan(se_col_major, sh, sw, half_r, half_c, scratch.allocator());
+        morph_van_herk_tiled<f64, IsErode>(src, dst, height, width, sw, init_val, plan, scratch.allocator());
+        return Error::ok();
+    }
+
+    struct Off {
+        i32 dr;
+        i32 dc;
+    };
+    Array<Off> off(scratch.allocator());
+    off.reserve(se_h * se_w);
+    for (i32 kj = 0; kj < sw; ++kj) {
+        for (i32 ki = 0; ki < sh; ++ki) {
+            if (se_col_major[as<usize>(kj) * as<usize>(sh) + as<usize>(ki)] != 0) {
+                off.push_back(Off{ki - half_r, kj - half_c});
+            }
+        }
+    }
+    if (off.empty()) {
+        for (usize i = 0; i < n; ++i) {
+            dst[i] = 0.0;
+        }
+        return Error::ok();
+    }
+
+    const f64 qnan = Limits<f64>::quiet_nan();
+    const usize thres = (n >= 16384u && width > 1u) ? usize{1} : (width + usize{1});
+    parallel_for(width, thres, [&](usize cb, usize ce) noexcept {
+        for (usize oc_u = cb; oc_u < ce; ++oc_u) {
+            const i32 oc = as<i32>(oc_u);
+            f64* dcol = dst + oc_u * height;
+            for (i32 orow = 0; orow < h; ++orow) {
+                f64 best = 0.0;
+                bool covered = false;
+                bool any_nan = false;
+                for (const Off& o : off) {
+                    const i32 c_in = oc + o.dc;
+                    const i32 r_in = orow + o.dr;
+                    if (c_in < 0 || c_in >= w || r_in < 0 || r_in >= h) {
                         continue;
                     }
-                    const i32 r_in = orow + ki - half_r;
-                    if (r_in < 0 || r_in >= h) {
-                        continue;
-                    }
-                    const f64 v = src_col_major[as<usize>(c_in) * height + as<usize>(r_in)];
+                    const f64 v = src[as<usize>(c_in) * height + as<usize>(r_in)];
                     if (is_nan(v)) {
                         any_nan = true;
                         continue;
@@ -381,20 +490,15 @@ Error morph_flat_f64_impl(MatRef<f64> src_mat, MatRef<u8> se_mat, MutMatRef<f64>
                         best = v;
                         covered = true;
                     } else if constexpr (IsErode) {
-                        if (v < best) {
-                            best = v;
-                        }
+                        if (v < best) best = v;
                     } else {
-                        if (v > best) {
-                            best = v;
-                        }
+                        if (v > best) best = v;
                     }
                 }
+                dcol[orow] = covered ? best : (any_nan ? qnan : 0.0);
             }
-            dst_col_major[as<usize>(oc) * height + as<usize>(orow)] =
-                covered ? best : (any_nan ? qnan : 0.0);
         }
-    }
+    });
     return Error::ok();
 }
 

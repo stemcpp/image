@@ -876,13 +876,9 @@ Error edge_2d_ex(MatRef<f64> img, const EdgeOptions& opts, MutMatRef<u8> out, f6
                 keep = ((bv[idx] >= bh[idx]) && bc >= b_at(ir, ic - 1) && bc > b_at(ir, ic + 1)) ||
                        ((bh[idx] >= bv[idx]) && bc >= b_at(ir - 1, ic) && bc > b_at(ir + 1, ic));
             } else if (opts.direction == EdgeDirection::Vertical) {
-                keep = (bv[idx] >= bh[idx]) &&
-                       ((bc >= b_at(ir, ic - 1) && bc > b_at(ir, ic + 1)) ||
-                        (bc >= b_at(ir - 1, ic) && bc > b_at(ir + 1, ic)));
+                keep = (bc >= b_at(ir, ic - 1) && bc > b_at(ir, ic + 1));
             } else {
-                keep = (bh[idx] >= bv[idx]) &&
-                       ((bc >= b_at(ir - 1, ic) && bc > b_at(ir + 1, ic)) ||
-                        (bc >= b_at(ir, ic - 1) && bc > b_at(ir, ic + 1)));
+                keep = (bc >= b_at(ir - 1, ic) && bc > b_at(ir + 1, ic));
             }
             if (keep) out_col_major[idx] = u8{1};
         }
