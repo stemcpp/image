@@ -68,19 +68,25 @@ Result<StrelMask> strel_disk_euclidean(f64 r, Allocator* alloc) {
 template <typename T, bool IsErode>
 void block_van_herk_typed(const T* in, T* out, i32 n, i32 lo, i32 hi, T pad, T* padded, T* prefix,
                           T* suffix) noexcept {
+    if (n <= 0) {
+        return;
+    }
     auto reduce = [](T a, T b) noexcept -> T { return IsErode ? min(a, b) : max(a, b); };
     const i32 k = hi - lo + 1;
-    const i32 off = -lo;
     const i32 m = n + k - 1;
+    // Window for output row r spans in[r + lo .. r + hi], which equals padded[r .. r + k - 1]
+    // with padded[q] = in[q + lo] when 0 <= q + lo < n, else pad (even when lo > 0 or hi < 0).
+    const i32 in_beg = clamp(-lo, i32{0}, m);
+    const i32 in_end = clamp(n - lo, in_beg, m);
 
-    for (i32 i = 0; i < off; ++i) {
-        padded[i] = pad;
+    for (i32 q = 0; q < in_beg; ++q) {
+        padded[q] = pad;
     }
-    for (i32 i = 0; i < n; ++i) {
-        padded[off + i] = in[i];
+    for (i32 q = in_beg; q < in_end; ++q) {
+        padded[q] = in[q + lo];
     }
-    for (i32 i = off + n; i < m; ++i) {
-        padded[i] = pad;
+    for (i32 q = in_end; q < m; ++q) {
+        padded[q] = pad;
     }
 
     for (i32 b = 0; b < m; b += k) {
