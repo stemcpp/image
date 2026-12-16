@@ -954,6 +954,26 @@ using DehazeOptionsF32 = DehazeOptionsT<f32>;
                                        MutArrayRef<f64> unit_out, MutArrayRef<f64> out_T = {},
                                        Allocator* alloc = nullptr);
 
+enum class HisteqColormapStatus : u8 {
+    Ok = 0,
+    BadMap = 1,
+    BadHgram = 2,
+};
+
+// Equalize a Kx3 column-major [0, 1] RGB colormap `cmap_col_major` (size 3*ncolors)
+// for indexed image values `idx_vals` (`is_zero_based` for uint8/uint16/logical).
+// If `hgram` is empty, uses a uniform target histogram of length `npts = max(2, ncolors)`.
+// Writes equalized Kx3 colormap to `out_newmap` (size 3*ncolors) and curve to `out_T` (size `npts`).
+[[nodiscard]] HisteqColormapStatus histeq_indexed_colormap(
+    ArrayRef<f64> idx_vals,
+    bool is_zero_based,
+    ArrayRef<f64> cmap_col_major,
+    usize ncolors,
+    ArrayRef<f64> hgram,
+    MutArrayRef<f64> out_newmap,
+    MutArrayRef<f64> out_T,
+    Allocator* alloc = nullptr);
+
 // Indexed image histogram (`counts` and `bins` must have size `ncolors`).
 [[nodiscard]] Error imhist_indexed(ArrayRef<f64> x_vals, bool is_zero_based_int, usize ncolors,
                                    MutArrayRef<f64> counts, MutArrayRef<f64> bins) noexcept;

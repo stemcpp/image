@@ -870,6 +870,99 @@ Error histeq_match_hgram(ArrayRef<f64> unit_in, ArrayRef<f64> hgram, i32 npts,
     return Error::ok();
 }
 
+HisteqColormapStatus histeq_indexed_colormap(
+    ArrayRef<f64> idx_vals,
+    bool is_zero_based,
+    ArrayRef<f64> cmap_col_major,
+    usize ncolors,
+    ArrayRef<f64> hgram,
+    MutArrayRef<f64> out_newmap,
+    MutArrayRef<f64> out_T,
+    Allocator* alloc) {
+    const usize npts = max<usize>(2u, ncolors);
+    if (ncolors < 1u || cmap_col_major.size() != 3u * ncolors || out_newmap.size() != 3u * ncolors ||
+        out_T.size() != npts) {
+        return HisteqColormapStatus::BadMap;
+    }
+
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Allocator* sa = scratch.allocator();
+    Array<f64> old_y(ncolors, 0.0, sa);
+    for (usize k = 0u; k < ncolors; ++k) {
+        const f64 r = cmap_col_major[k];
+        const f64 g = cmap_col_major[k + ncolors];
+        const f64 b = cmap_col_major[k + 2u * ncolors];
+        if (!is_finite(r) || r < 0.0 || r > 1.0 ||
+            !is_finite(g) || g < 0.0 || g > 1.0 ||
+            !is_finite(b) || b < 0.0 || b > 1.0) {
+            return HisteqColormapStatus::BadMap;
+        }
+        const f64 y = 0.2989360212937755 * r + 0.5870430744511212 * g + 0.1140209042551033 * b;
+        old_y[k] = clamp(y, 0.0, 1.0);
+    }
+
+    ArrayRef<f64> eff_hgram = hgram;
+    Array<f64> flat_hgram(sa);
+    if (!hgram.empty()) {
+        if (hgram.size() < 2u) {
+            return HisteqColormapStatus::BadHgram;
+        }
+        f64 hsum = 0.0;
+        for (usize i = 0u; i < hgram.size(); ++i) {
+            if (!is_finite(hgram[i]) || hgram[i] < 0.0) {
+                return HisteqColormapStatus::BadHgram;
+            }
+            hsum += hgram[i];
+        }
+        if (!(hsum > 0.0)) {
+            return HisteqColormapStatus::BadHgram;
+        }
+    } else {
+        flat_hgram.resize(npts, 1.0);
+        eff_hgram = flat_hgram.as_ref();
+    }
+
+    const usize n = idx_vals.size();
+    Array<f64> pix_y(n, 0.0, sa);
+    for (usize i = 0u; i < n; ++i) {
+        const f64 raw = idx_vals[i];
+        if (is_nan(raw)) {
+            pix_y[i] = old_y[0u];
+            continue;
+        }
+        i64 idx = is_zero_based ? as<i64>(keel::floor(raw)) : (as<i64>(keel::floor(raw)) - i64{1});
+        if (idx < i64{0}) idx = i64{0};
+        if (idx >= as<i64>(ncolors)) idx = as<i64>(ncolors) - i64{1};
+        pix_y[i] = old_y[as<usize>(idx)];
+    }
+
+    Array<f64> eq_pix(n, 0.0, sa);
+    if (histeq_match_hgram(pix_y.as_ref(), eff_hgram, as<i32>(npts), eq_pix.as_mut_ref(), out_T, sa)
+            .is_err()) {
+        return HisteqColormapStatus::BadHgram;
+    }
+
+    const f64 denom_npts = as<f64>(npts - 1u);
+    for (usize k = 0u; k < ncolors; ++k) {
+        const i32 lvl = (npts > 1u)
+            ? clamp(as<i32>(keel::floor(old_y[k] * denom_npts)), i32{0}, as<i32>(npts) - i32{1})
+            : i32{0};
+        const f64 new_y = out_T[as<usize>(lvl)];
+        if (old_y[k] > 0.0) {
+            const f64 scale = new_y / old_y[k];
+            out_newmap[k]                 = clamp(cmap_col_major[k] * scale, 0.0, 1.0);
+            out_newmap[k + ncolors]       = clamp(cmap_col_major[k + ncolors] * scale, 0.0, 1.0);
+            out_newmap[k + 2u * ncolors]  = clamp(cmap_col_major[k + 2u * ncolors] * scale, 0.0, 1.0);
+        } else {
+            const f64 y_clamped = clamp(new_y, 0.0, 1.0);
+            out_newmap[k]                 = y_clamped;
+            out_newmap[k + ncolors]       = y_clamped;
+            out_newmap[k + 2u * ncolors]  = y_clamped;
+        }
+    }
+    return HisteqColormapStatus::Ok;
+}
+
 Error imhistmatch_unit(ArrayRef<f64> in_unit, ArrayRef<f64> ref_unit, i32 npts, i32 nbins,
                        MutArrayRef<f64> out_unit, MutArrayRef<f64> out_hgram,
                        Allocator* alloc) {
